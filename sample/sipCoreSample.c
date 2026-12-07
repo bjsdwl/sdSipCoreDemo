@@ -8,7 +8,7 @@
  *
  *   sdSipCoreInit
  *   Create Server → Open → 命令 SERVER_SET_ADMISSION
- *   Create Client → Open → 命令 CLIENT_REGISTER   Open 只打开，REGISTER 才向上级注册
+ *   Create Client → Open（只带通道1）→ 命令 CLIENT_REGISTER → 命令 CLIENT_UPSERT_ROUTE 追加通道2
  *   回调 SERVER_DEVICE 且 regState=2 后，命令 SERVER_OPEN_STREAM
  *   Ctrl+C → Destroy → Deinit
  *
@@ -49,9 +49,7 @@ static const char *g_initJson =
     "}";
 
 /* sdSipCoreOpen，只用于 Server。取值来自现场 [server]。
- * sipIp 可省略，现场为空，这里没写。media.ip 可省略，现场为空，省略时用 local.ip，只写入 SDP。
- * media 整个不写也收流，从 17000 起。写了 media 时 port 可省略，省略同样从 17000 起。
- * mediaStreams 现场未写，这里按缺省写 8。
+ * sipIp 可省略，现场为空，这里没写。
  * {
  *   "serverId": "35080000002000000001", // 必填。本级 20 位编码
  *   "realm": "3508000000",              // 必填。Digest 域
@@ -63,15 +61,7 @@ static const char *g_initJson =
  *   "expires": 3600,                    // 可省略，默认 3600。1～604800 秒
  *   "heartbeat": 60,                    // 可省略，默认 60。1～86400 秒
  *   "heartbeatRetry": 3,                // 可省略，默认 3。1～30
- *   "authenticate": false,              // 可省略，默认 true。false 时白名单内不发 401
- *   "activeInvite": false,              // 可省略，默认 false
- *                                       // false：调用者发 OPEN_STREAM
- *                                       // true：下级注册后库按 routes 的源通道自己 INVITE
- *   "mediaStreams": 8,                  // 可省略，默认 8。限制在 1～64
- *   "media": {                          // 可省略。不写时库仍从 17000 起收流
- *     "port": 17000                     // 可省略，默认 17000。0 由操作系统分配
- *                                       // 正数从该端口起到 port+1000
- *   }
+ *   "authenticate": true,               // 可省略，默认 false。true 时未带 Authorization 回 401
  * }
  */
 static const char *g_serverOpenJson =
@@ -86,25 +76,19 @@ static const char *g_serverOpenJson =
     "  \"expires\": 3600,\n"
     "  \"heartbeat\": 60,\n"
     "  \"heartbeatRetry\": 3,\n"
-    "  \"authenticate\": false,\n"
-    "  \"activeInvite\": false,\n"
-    "  \"mediaStreams\": 8,\n"
-    "  \"media\": {\n"
-    "    \"port\": 17000\n"
-    "  }\n"
+    "  \"authenticate\": true,\n"
+    "  \"password\": \"12345678a\"\n"
     "}";
 
 /* SIPCORE_COMMAND_SERVER_SET_ADMISSION。整份替换准入。口令不进事件和日志。
- * 现场 [server].password，以及启用的 [uac0]、[uac1]。这两路 uac 没有单独口令，省略 password。
+ * 现场启用的 [uac0]、[uac1]。这两路没有单独口令。
+ * 某台没写 password，用 Open 的共享密钥。写了 password，这台注册以它自己的口令为准。
  * {
- *   "server": {                              // 必填
- *     "password": "*******"                // 可省略。设备没写 password 时用它
- *   },
  *   "uacs": [                                // 必填。最多 64 条，deviceId 不可重复
  *     {
  *       "deviceId": "35080000001320000191",  // 必填
  *       "enable": true                       // 必填。false 不准入
- *                                            // password 可省略。空则用 server.password
+ *                                            // password 可省略。没写用共享密钥，写了以这台为准
  *     },
  *     {
  *       "deviceId": "35080000001320000010",  // 必填。与上一项字段相同
@@ -116,9 +100,6 @@ static const char *g_serverOpenJson =
  */
 static const char *g_admissionJson =
     "{\n"
-    "  \"server\": {\n"
-    "    \"password\": \"*******\"\n"
-    "  },\n"
     "  \"uacs\": [\n"
     "    {\n"
     "      \"deviceId\": \"35080000001320000191\",\n"
@@ -132,7 +113,7 @@ static const char *g_admissionJson =
     "}";
 
 /* Client 的 sdSipCoreOpen。句柄已 Create、尚未打开。成功只表示这一轮已打开，不发 REGISTER。
- * 取值来自现场 [platform0]、[info]、启用的 [catalogItem0]、[catalogItem1]。
+ * 取值来自现场 [platform0]、[info]、启用的 [catalogItem0]。通道2不在这里，打开后用 UPSERT_ROUTE 追加。
  * userAgent 不在配置里，写 sdSipCoreDemo。
  * NULL、空串、{} 都不行。打开后再发 CLIENT_REGISTER，json 为 NULL。完成看 CLIENT_REGISTER_STATE。
  * {
@@ -140,7 +121,7 @@ static const char *g_admissionJson =
  *   "name": "sdSipCoreDemo",                 // 可省略。目录第一项名称，空则用 deviceId
  *   "manufacturer": "SDWL",                  // 可省略。目录第一项厂商
  *   "model": "sdSipCoreDemo",                // 可省略。目录第一项型号
- *   "password": "*******",                 // 可省略。向上注册的口令。库取走，不进事件
+ *   "password": "12345678a",               // 向上注册应写。省略时为空口令。库取走，不进事件
  *   "userAgent": "sdSipCoreDemo",            // 可省略
  *   "id": "platform0",                       // 必填。这一路 Client 的名字，事件里的 platformId
  *   "platform": {                            // 必填
@@ -156,19 +137,13 @@ static const char *g_admissionJson =
  *   "expires": 3600,                         // 可省略，默认 3600
  *   "heartbeat": 60,                         // 可省略，默认 60
  *   "heartbeatRetry": 3,                     // 可省略，默认 3
- *   "routes": [                              // 可省略。没有通道时省略或 []
+ *   "routes": [                              // 可省略。没有通道时省略或 []。本示例只写通道1
  *     {
  *       "channelId": "13020000001310000001", // 必填。上级点播和目录里的通道编码
  *       "deviceId": "35080000001320000191",  // 必填。下级注册编码
  *       "sourceChannelId": "35080000001320000191", // 可省略，默认等于 deviceId。向下 INVITE 的通道
  *       "name": "通道1"                      // 可省略。空则目录名称用 channelId
  *                                            // mode 不写。省略时库按 gateway 把 RTP 交给调用方
- *     },
- *     {
- *       "channelId": "13020000001310000002", // 必填。与上一项字段相同
- *       "deviceId": "35080000001320000010",  // 必填
- *       "sourceChannelId": "35080000001320000010", // 可省略，默认等于 deviceId
- *       "name": "通道2"                      // 可省略。mode 同样不写
  *     }
  *   ]
  * }
@@ -180,7 +155,7 @@ static const char *g_platformJson =
     "  \"name\": \"sdSipCoreDemo\",\n"
     "  \"manufacturer\": \"SDWL\",\n"
     "  \"model\": \"sdSipCoreDemo\",\n"
-    "  \"password\": \"*******\",\n"
+    "  \"password\": \"12345678a\",\n"
     "  \"userAgent\": \"sdSipCoreDemo\",\n"
     "  \"id\": \"platform0\",\n"
     "  \"platform\": {\n"
@@ -200,16 +175,29 @@ static const char *g_platformJson =
     "    {\n"
     "      \"channelId\": \"13020000001310000001\",\n"
     "      \"deviceId\": \"35080000001320000191\",\n"
-      "      \"sourceChannelId\": \"35080000001320000191\",\n"
+    "      \"sourceChannelId\": \"35080000001320000191\",\n"
     "      \"name\": \"通道1\"\n"
-    "    },\n"
-    "    {\n"
-    "      \"channelId\": \"13020000001310000002\",\n"
-    "      \"deviceId\": \"35080000001320000010\",\n"
-    "      \"sourceChannelId\": \"35080000001320000010\",\n"
-    "      \"name\": \"通道2\"\n"
     "    }\n"
     "  ]\n"
+    "}";
+
+/* SIPCORE_COMMAND_CLIENT_UPSERT_ROUTE。Client 已经打开之后追加或替换。
+ * 一条路由对象按 channelId 合并：没有就追加，已有就替换。其它通道不动。
+ * 带 routes 时变成整表替换，这里不带。必须已经打开，否则 WRONG_STATE。
+ * 成功后库按新表重发目录。现场 [catalogItem1]。
+ * {
+ *   "channelId": "13020000001310000002",     // 必填。上级点播和目录里的通道编码
+ *   "deviceId": "35080000001320000010",      // 必填。下级注册编码
+ *   "sourceChannelId": "35080000001320000010", // 可省略，默认等于 deviceId
+ *   "name": "通道2"                          // 可省略。空则目录名称用 channelId
+ * }
+ */
+static const char *g_upsertRouteJson =
+    "{\n"
+    "  \"channelId\": \"13020000001310000002\",\n"
+    "  \"deviceId\": \"35080000001320000010\",\n"
+    "  \"sourceChannelId\": \"35080000001320000010\",\n"
+    "  \"name\": \"通道2\"\n"
     "}";
 
 struct SDemoApp {
@@ -307,6 +295,7 @@ static const char *commandName(ESipCoreCommand command) {
   if (command == SIPCORE_COMMAND_SERVER_SET_ADMISSION) return "SERVER_SET_ADMISSION";
   if (command == SIPCORE_COMMAND_SERVER_OPEN_STREAM) return "SERVER_OPEN_STREAM";
   if (command == SIPCORE_COMMAND_CLIENT_REGISTER) return "CLIENT_REGISTER";
+  if (command == SIPCORE_COMMAND_CLIENT_UPSERT_ROUTE) return "CLIENT_UPSERT_ROUTE";
   return "UNKNOWN";
 }
 
@@ -380,7 +369,7 @@ static void onRtp(size_t userData, size_t streamId, const struct SSipCoreMediaUn
  *   "streamId": 1,                           // 库内流编号
  *   "state": "opening",                      // opening / sip_answered / rtp_flowing / failed / closed
  *   "refs": 1,
- *   "mediaIp": "192.168.10.170",             // Open 未写 media.ip 时等于 local.ip
+ *   "mediaIp": "192.168.10.170",             // 写入 SDP 的收流地址
  *   "mediaPort": 17000                       // 写进向下 INVITE 的收流端口
  * }
  * 回调里可以发命令，不能 Close / Destroy。事件 JSON 只在本次回调内有效。
@@ -487,7 +476,8 @@ static int openClient(struct SDemoApp *pApp) {
   printf("[打开] Client Open 完成\n");
   fflush(stdout);
   sendCommand(pApp->hClient, "Client", SIPCORE_COMMAND_CLIENT_REGISTER, NULL, NULL, 0);
-  return 1;
+  code = sendCommand(pApp->hClient, "Client", SIPCORE_COMMAND_CLIENT_UPSERT_ROUTE, g_upsertRouteJson, NULL, 0);
+  return code == SD_SIP_CORE_OK;
 }
 
 static void shutdownCore(struct SDemoApp *pApp, int inited) {

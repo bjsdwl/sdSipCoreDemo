@@ -1,6 +1,6 @@
 ﻿# sdSipCoreDemo
 
-按 `sdsipcore` 的调用顺序写的一份最简示例。Server 和 Client 都是先 `Create`，再 `Open`。Server 打开后下发准入。Client 的 `Open` 只打开这一轮，接着发 `CLIENT_REGISTER` 才向上级注册。`activeInvite` 为 0，下级 `regState` 为 2 后由示例发 `OPEN_STREAM`。JSON 字段的必填和可省略写在 `sample/sipCoreSample.c` 每段常量上面。
+按 `sdsipcore` 的调用顺序写的一份最简示例。Server 和 Client 都是先 `Create`，再 `Open`。Server 打开后下发准入。Client 的 `Open` 只打开这一轮，只带通道1，接着发 `CLIENT_REGISTER` 才向上级注册，再用 `CLIENT_UPSERT_ROUTE` 追加通道2。下级 `regState` 为 2 后由示例发 `OPEN_STREAM`。JSON 字段的必填和可省略写在 `sample/sipCoreSample.c` 每段常量上面。
 
 公开头文件在 `include/`，Windows x64 Release 库在 `windows/`。业务代码只包含 `sdSipCore.h`。详细说明见 `docs/使用说明.md`。
 
@@ -36,8 +36,9 @@ sdSipCoreCreate(&hServer, SIP_CORE_ROLE_SERVER, onServerEvent, onStream, ...)
 sdSipCoreOpen(hServer, Server Open JSON)          /* NULL、""、{} 都不行 */
 sdSipCoreSendCommand(hServer, SIPCORE_COMMAND_SERVER_SET_ADMISSION, 准入 JSON)
 sdSipCoreCreate(&hClient, SIP_CORE_ROLE_CLIENT, onClientEvent, onStream, ...)
-sdSipCoreOpen(hClient, Client Open JSON)          /* 只打开，不发 REGISTER */
+sdSipCoreOpen(hClient, Client Open JSON)          /* 只打开，只带通道1，不发 REGISTER */
 sdSipCoreSendCommand(hClient, SIPCORE_COMMAND_CLIENT_REGISTER, NULL)
+sdSipCoreSendCommand(hClient, SIPCORE_COMMAND_CLIENT_UPSERT_ROUTE, 通道2 JSON)
 onServerEvent：
   SERVER_DEVICE 且 regState 为 2 时，发 SIPCORE_COMMAND_SERVER_OPEN_STREAM
 Ctrl+C
@@ -79,11 +80,10 @@ linux/bin/sdSipCoreDemo --client
 | 项 | 值 |
 |----|----|
 | Server 监听 | `192.168.10.170:5060`，编码 `35080000002000000001`，域 `3508000000` |
-| 鉴权 | `authenticate` 为 false。口令 `*******` 仍随准入下发 |
+| 鉴权 | `authenticate` 为 true，口令 `*******` 写在 Open |
 | 允许设备 | `35080000001320000191`、`35080000001320000010` |
-| 收流 | `media.port` 从 `17000` 起。`media.ip` 省略，用监听地址 |
 | Client | 本机 `192.168.4.170:21234`，向上级 `192.168.4.40:5060` 注册 |
 | 本级编码 | `13020000001180000011`，上级编码 `13020000002000000101` |
-| 上报通道 | `13020000001310000001`、`13020000001310000002` |
+| 上报通道 | Open 写 `13020000001310000001`。`13020000001310000002` 用 `UPSERT_ROUTE` 追加 |
 
 Ctrl+C 结束。详细说明见 `docs/使用说明.md`。
