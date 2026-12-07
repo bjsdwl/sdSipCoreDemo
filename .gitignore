@@ -1,0 +1,12 @@
+build/
+build-linux/
+build-clangd/
+
+**/logs/
+*.log
+
+windows/bin/*.exe
+windows/bin/*.pdb
+windows/bin/*.ilk
+linux/bin/sdSipCoreDemo
+linux/bin/sipCoreSample

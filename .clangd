@@ -1,0 +1,8 @@
+CompileFlags:
+  # 读 build-clangd/compile_commands.json。不要指向 build/：
+  # Visual Studio 生成器不写这份数据库。Windows 上若放符号链接，长度为 0，
+  # clangd 会把它当成空数据库，函数无法跳转。
+  CompilationDatabase: build-clangd
+
+Diagnostics:
+  UnusedIncludes: None
