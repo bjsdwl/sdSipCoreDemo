@@ -14,9 +14,10 @@
 /* 调用顺序。只包含 sdSipCore.h。
  *
  *   Init
- *   Create Server → Open（已有 uacs）→ UPSERT_UAC 追加 35080000001320000010
- *   Create Client → Open（通道1）→ REGISTER → UPSERT_ROUTE 追加通道2
- *   SERVER_DEVICE 且 DEMO_REG_REGISTERED → OPEN_STREAM
+ *   Create Server → Open（已有 uacs 准入名单）→ UPSERT_UAC 追加 35080000001320000010
+ *   Create Client → Open（通道1 点播映射）→ REGISTER → UPSERT_ROUTE 追加通道2
+ *   SERVER_DEVICE 且 DEMO_REG_REGISTERED → QUERY_CATALOG
+ *   SERVER_CATALOG 里有手填的源通道 → OPEN_STREAM
  *   Ctrl+C → Destroy → Deinit
  *
  * 从库里得到流后不经修改，原样返回给库（RTP）。收包只入队，另一线程 SubmitMedia。
@@ -26,16 +27,17 @@
 struct SDemoPull {
   const char *pCatalogChannelId;  /* 报给上级的通道。如 13020000001310000001 */
   const char *pDeviceId;          /* 下级设备号。如 35080000001320000191 */
-  const char *pSourceChannelId;   /* 向这台下级要视频的通道。与 pDeviceId 设备号相同 */
+  const char *pSourceChannelId;   /* 操作员手填的下级通道。编码类型位区分视频、音频。示例与设备号相同 */
   int         opened;             /* 1 表示已经拉流 */
   uint64_t    streamId;           /* 拉流编号。0 表示还没有 */
   uint64_t    playId;             /* 点播编号。0 表示还没有点播 */
+  int         catalogSent;        /* 1 表示已向这台要目录。离线清掉 */
 };
 
 /* 两台下级，每台一路。 */
 static struct SDemoPull g_pulls[] = {
-    {"13020000001310000001", "35080000001320000191", "35080000001320000191", 0, 0, 0},
-    {"13020000001310000002", "35080000001320000010", "35080000001320000010", 0, 0, 0},
+    {"13020000001310000001", "35080000001320000191", "35080000001320000191", 0, 0, 0, 0},
+    {"13020000001310000002", "35080000001320000010", "35080000001320000010", 0, 0, 0, 0},
 };
 
 static osPthreadMutex g_pullLock;
@@ -219,7 +221,7 @@ static const char *g_initJson =
  *   "heartbeatRetry": 3,                // 可省略。默认 3。1～30
  *   "authenticate": true,               // 可省略。默认 false
  *   "password": "12345678a",            // 可省略。默认 sdwl@2018
- *   "uacs": [                           // 可省略。没有下级就不写。最多 64 条
+ *   "uacs": [                           // 可省略。准入名单。没有下级就不写。最多 64 条
  *     {
  *       "deviceId": "35080000001320000191", // 必填
  *       "enable": true                      // 必填。false 不准入
@@ -250,9 +252,9 @@ static const char *g_serverOpenJson =
     "  ]\n"
     "}";
 
-/* UPSERT_UAC。打开后按 deviceId 追加，不删已有设备。
+/* UPSERT_UAC。打开后按 deviceId 追加准入名单，不删已有设备。
  * {
- *   "uacs": [                               // 必填。最多 64 条
+ *   "uacs": [                               // 必填。准入名单。最多 64 条
  *     {
  *       "deviceId": "35080000001320000010", // 必填
  *       "enable": true                      // 可省略。默认 true
@@ -301,7 +303,7 @@ static const char *g_admissionJson =
  *     }
  *   ]
  * }
- * mode 不写，按 gateway。manufacturer、model 空则用本平台已有值。
+ * 点播映射没写 manufacturer、model 时，报给上级的目录用本级 Open 的 SDWL、sdSipCoreDemo。这一路写了就用自己的。
  */
 static const char *g_platformJson =
     "{\n"
@@ -335,9 +337,9 @@ static const char *g_platformJson =
     "  ]\n"
     "}";
 
-/* UPSERT_ROUTE。打开后按 channelId 追加或替换，其它通道不动。
+/* UPSERT_ROUTE。打开后按 channelId 追加或替换点播映射，其它通道不动。
  * {
- *   "routes": [
+ *   "routes": [                              // 必填。点播映射
  *     {
  *       "channelId": "13020000001310000002", // 必填。上级通道
  *       "deviceId": "35080000001320000010",  // 必填。下级编码
@@ -476,6 +478,7 @@ static const char *eventName(size_t id) {
 static const char *commandName(ESipCoreCommand command) {
   if (command == SIPCORE_CMD_SERVER_SET_ADMISSION) return "SERVER_SET_ADMISSION";
   if (command == SIPCORE_CMD_SERVER_UPSERT_UAC) return "SERVER_UPSERT_UAC";
+  if (command == SIPCORE_CMD_SERVER_QUERY_CATALOG) return "SERVER_QUERY_CATALOG";
   if (command == SIPCORE_CMD_SERVER_OPEN_STREAM) return "SERVER_OPEN_STREAM";
   if (command == SIPCORE_CMD_CLIENT_REGISTER) return "CLIENT_REGISTER";
   if (command == SIPCORE_CMD_CLIENT_UPSERT_ROUTE) return "CLIENT_UPSERT_ROUTE";
@@ -537,12 +540,13 @@ static void onRtp(size_t userData, size_t streamId, const struct SSipCoreMediaUn
   enqueueRtp(streamId, unit);
 }
 
-/* OPEN_STREAM。regState 为 DEMO_REG_REGISTERED 才发。同一设备、同一源通道已有流则复用。
+/* QUERY_CATALOG。已注册才发。通道以下级目录为准。
  * {
- *   "deviceId": "35080000001320000191", // 必填。下级编码
- *   "channelId": "35080000001320000191" // 必填。源通道
+ *   "deviceId": "35080000001320000191" // 必填。下级编码
  * }
- * 应答。新流：
+ * SERVER_CATALOG.body 是下级上传的目录原文。只在 DeviceList 里有手填的源通道时才拉流。
+ * 程序不从目录里挑视频或音频。
+ * OPEN_STREAM 应答。新流：
  * {
  *   "streamId": 65537,               // 高 16 位代数从 1 起，低 16 位是槽位加 1。第一路 65537，第二路 65538。重试不换
  *   "state": "opening",              // 新流固定 opening。复用时是当前状态
@@ -553,10 +557,9 @@ static void onRtp(size_t userData, size_t streamId, const struct SSipCoreMediaUn
  * SERVER_DEVICE.regState：DEMO_REG_IDLE、DEMO_REG_REGISTERING、DEMO_REG_REGISTERED、DEMO_REG_REJECTED、DEMO_REG_EXPIRED。
  * STREAM_STATE.state：opening、sip_answered、rtp_flowing、failed、closed。
  */
-static int openRegisteredStream(struct SDemoApp *pApp, const char *pJson, size_t infoSize) {
+static int queryRegisteredCatalog(struct SDemoApp *pApp, const char *pJson, size_t infoSize) {
   char deviceId[40];
   char json[160];
-  char resp[512];
   int regState = 0;
   int index;
   int count;
@@ -573,20 +576,99 @@ static int openRegisteredStream(struct SDemoApp *pApp, const char *pJson, size_t
       pPull->opened = 0;
       pPull->streamId = 0;
       pPull->playId = 0;
+      pPull->catalogSent = 0;
       if (g_pullLockReady) osThreadMutexUnlock(&g_pullLock);
       return 0;
     }
-    if (pPull->opened) return 0;
-    snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\",\n  \"channelId\": \"%s\"\n}", pPull->pDeviceId, pPull->pSourceChannelId);
+    if (pPull->opened || pPull->catalogSent) return 0;
+    /* 默认按与设备号相同的源通道直接拉流。现不使用，先查目录。
+    snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\",\n  \"channelId\": \"%s\"\n}", pPull->pDeviceId,
+             pPull->pSourceChannelId);
     code = sendCommand(pApp->hServer, "Server", SIPCORE_CMD_SERVER_OPEN_STREAM, json, resp, (int32_t)sizeof(resp));
+    */
+    snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\"\n}", pPull->pDeviceId);
+    code = sendCommand(pApp->hServer, "Server", SIPCORE_CMD_SERVER_QUERY_CATALOG, json, NULL, 0);
     if (code == SD_SIP_CORE_OK) {
-      uint64_t streamId = 0;
-      if (jsonUint64(resp, strlen(resp), "streamId", &streamId) && streamId != 0) {
-        if (g_pullLockReady) osThreadMutexLock(&g_pullLock);
-        pPull->opened = 1;
-        pPull->streamId = streamId;
-        if (g_pullLockReady) osThreadMutexUnlock(&g_pullLock);
-      }
+      if (g_pullLockReady) osThreadMutexLock(&g_pullLock);
+      pPull->catalogSent = 1;
+      if (g_pullLockReady) osThreadMutexUnlock(&g_pullLock);
+    }
+    return 0;
+  }
+  return 0;
+}
+
+/* DeviceList 里是否有操作员手填的这一路。 */
+static int catalogListsChannel(const char *pJson, size_t length, const char *pChannelId) {
+  const char *pList;
+  const char *pEndList;
+  const char *pAt;
+  if (pChannelId == NULL || pChannelId[0] == '\0') return 0;
+  pList = findText(pJson, length, "<DeviceList");
+  if (pList == NULL) return 0;
+  pEndList = findText(pList, (size_t)((pJson + length) - pList), "</DeviceList>");
+  if (pEndList == NULL) pEndList = pJson + length;
+  pAt = pList;
+  while (pAt < pEndList) {
+    const char *pTag;
+    const char *pClose;
+    char id[40];
+    int size;
+    pTag = findText(pAt, (size_t)(pEndList - pAt), "<DeviceID>");
+    if (pTag == NULL || pTag >= pEndList) break;
+    pTag += (int)strlen("<DeviceID>");
+    pClose = findText(pTag, (size_t)(pEndList - pTag), "</DeviceID>");
+    if (pClose == NULL || pClose > pEndList) break;
+    size = (int)(pClose - pTag);
+    if (size <= 0 || size >= (int)sizeof(id)) {
+      pAt = pClose + 11;
+      continue;
+    }
+    memcpy(id, pTag, (size_t)size);
+    id[size] = '\0';
+    if (strcmp(id, pChannelId) == 0) return 1;
+    pAt = pClose + 11;
+  }
+  return 0;
+}
+
+/* SERVER_CATALOG。QUERY_CATALOG 回来的目录。JSON 只在本次回调内有效。
+ * {
+ *   "event": "SERVER_CATALOG",
+ *   "deviceId": "35080000001320000191", // 被查的下级
+ *   "body": "<Response><CmdType>Catalog</CmdType><DeviceID>35080000001320000191</DeviceID><SumNum>1</SumNum><DeviceList Num=\"1\"><Item><DeviceID>35080000001320000191</DeviceID><Status>ON</Status></Item></DeviceList></Response>",
+ *   "bodySize": 212                     // 上面这条 body 的字节数，不含结尾 NUL。超过 8192 截断
+ * }
+ * 拉流用手填的源通道，且这一路必须出现在 DeviceList 里。
+ */
+static int openCatalogStream(struct SDemoApp *pApp, const char *pJson, size_t infoSize) {
+  char deviceId[40];
+  char json[160];
+  char resp[512];
+  int index;
+  int count;
+  int32_t code;
+  if (pApp == NULL || pApp->hServer == NULL) return 0;
+  if (!copyJsonString(pJson, infoSize, "deviceId", deviceId, (int)sizeof(deviceId))) return 0;
+  count = (int)(sizeof(g_pulls) / sizeof(g_pulls[0]));
+  for (index = 0; index < count; index++) {
+    struct SDemoPull *pPull = &g_pulls[index];
+    uint64_t streamId = 0;
+    if (strcmp(deviceId, pPull->pDeviceId) != 0) continue;
+    if (!pPull->catalogSent || pPull->opened) return 0;
+    if (!catalogListsChannel(pJson, infoSize, pPull->pSourceChannelId)) {
+      printf("[目录] %s 未上传通道 %s，不拉流\n", deviceId, pPull->pSourceChannelId);
+      fflush(stdout);
+      return 0;
+    }
+    snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\",\n  \"channelId\": \"%s\"\n}", pPull->pDeviceId,
+             pPull->pSourceChannelId);
+    code = sendCommand(pApp->hServer, "Server", SIPCORE_CMD_SERVER_OPEN_STREAM, json, resp, (int32_t)sizeof(resp));
+    if (code == SD_SIP_CORE_OK && jsonUint64(resp, strlen(resp), "streamId", &streamId) && streamId != 0) {
+      if (g_pullLockReady) osThreadMutexLock(&g_pullLock);
+      pPull->opened = 1;
+      pPull->streamId = streamId;
+      if (g_pullLockReady) osThreadMutexUnlock(&g_pullLock);
     }
     return 0;
   }
@@ -599,9 +681,9 @@ static int onServerEvent(size_t userData, size_t id, const void *info, size_t in
   printEvent("Server", id, pJson, infoSize);
   switch (id) {
   case SIPCORE_EVENT_SERVER_DEVICE:
-    return openRegisteredStream(pApp, pJson, infoSize);
+    return queryRegisteredCatalog(pApp, pJson, infoSize);
   case SIPCORE_EVENT_SERVER_CATALOG:
-    return 0;
+    return openCatalogStream(pApp, pJson, infoSize);
   case SIPCORE_EVENT_STREAM_STATE:
     return 0;
   case SIPCORE_EVENT_PLAY_STATE:
@@ -635,7 +717,6 @@ static int onClientEvent(size_t userData, size_t id, const void *info, size_t in
      *   "state": "accepted",                 // incoming、preparing、accepted、streaming、closed、failed
      *   "code": 200,                         // accepted 为 200。失败可为 480。其余多为 0
      *   "reason": "",                        // 失败原因。空串也会写出
-     *   "mode": "gateway"                    // 路由没写 mode 时是 gateway
      * }
      * accepted、streaming 记下 playId。closed、failed 清掉。
      */
