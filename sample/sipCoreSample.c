@@ -4,39 +4,196 @@
 #include <stdio.h>
 #include <string.h>
 
-/* 网关调用 sdsipcore 的最简顺序。只走 sdSipCore.h。
+/* SERVER_DEVICE 的 regState。 */
+#define DEMO_REG_IDLE 0         /* 空闲 */
+#define DEMO_REG_REGISTERING 1  /* 正在注册 */
+#define DEMO_REG_REGISTERED 2   /* 已注册 */
+#define DEMO_REG_REJECTED 3     /* 拒绝 */
+#define DEMO_REG_EXPIRED 4      /* 超时离线 */
+
+/* 调用顺序。只包含 sdSipCore.h。
  *
- *   sdSipCoreInit
- *   Create Server → Open → 命令 SERVER_SET_ADMISSION
- *   Create Client → Open（只带通道1）→ 命令 CLIENT_REGISTER → 命令 CLIENT_UPSERT_ROUTE 追加通道2
- *   回调 SERVER_DEVICE 且 regState=2 后，命令 SERVER_OPEN_STREAM
+ *   Init
+ *   Create Server → Open（已有 uacs）→ UPSERT_UAC 追加 35080000001320000010
+ *   Create Client → Open（通道1）→ REGISTER → UPSERT_ROUTE 追加通道2
+ *   SERVER_DEVICE 且 DEMO_REG_REGISTERED → OPEN_STREAM
  *   Ctrl+C → Destroy → Deinit
  *
- * 不加参数时 Server 和 Client 一起运行。--server、--client 只开对应一侧。
- * JSON 取值来自现场 sdSecureGateway.cfg 的 [log]、[server]、[uacN]、[platform0]、[catalogItemN]、[info]。
- * 未启用的 [platform1]、[uac2]、[uac3]、[catalogItem2]、[catalogItem3] 不写入。
- * 目录由库按 routes 生成。路由不写 mode，库按 gateway 把 RTP 交给本示例。
- * 本示例原样调用 SubmitMedia 发回上级。这里不查下级目录，不发 PLAY_ACCEPT，也不发 OPEN_BRIDGE。
+ * 从库里得到流后不经修改，原样返回给库（RTP）。收包只入队，另一线程 SubmitMedia。
  */
 
-/* 现场启用的下级。注册后按 sourceChannelId 拉流。这两路的源通道与 deviceId 相同。 */
+/* 一路。一个上级通道、一台下级、一个源通道。 */
 struct SDemoPull {
-  const char *pDeviceId;
-  const char *pChannelId;
-  int opened;
+  const char *pCatalogChannelId;  /* 报给上级的通道。如 13020000001310000001 */
+  const char *pDeviceId;          /* 下级设备号。如 35080000001320000191 */
+  const char *pSourceChannelId;   /* 向这台下级要视频的通道。与 pDeviceId 设备号相同 */
+  int         opened;             /* 1 表示已经拉流 */
+  uint64_t    streamId;           /* 拉流编号。0 表示还没有 */
+  uint64_t    playId;             /* 点播编号。0 表示还没有点播 */
 };
 
+/* 两台下级，每台一路。 */
 static struct SDemoPull g_pulls[] = {
-    {"35080000001320000191", "35080000001320000191", 0},
-    {"35080000001320000010", "35080000001320000010", 0},
+    {"13020000001310000001", "35080000001320000191", "35080000001320000191", 0, 0, 0},
+    {"13020000001310000002", "35080000001320000010", "35080000001320000010", 0, 0, 0},
 };
 
-/* sdSipCoreInit。顶层必须是对象，可以是 {}。现场 [log] 是 level=info、file=1。
- * retainDays、maxFiles、ini 可省略，这里没写。
+static osPthreadMutex g_pullLock;
+static int g_pullLockReady;
+
+/* 每路一条队列，下标与 g_pulls 相同。512 槽。满了只丢这一路。 */
+enum { demoRtpCap = 512, demoRtpBytes = 1600, demoPullCount = (int)(sizeof(g_pulls) / sizeof(g_pulls[0])) };
+
+struct SDemoRtp {
+  uint64_t playId;
+  uint32_t length;
+  uint8_t data[demoRtpBytes];
+};
+
+struct SDemoRtpLane {
+  struct SDemoRtp slots[demoRtpCap];
+  int readIndex;
+  int writeIndex;
+  int count;
+};
+
+struct SDemoRtpQueue {
+  struct SDemoRtpLane lanes[demoPullCount];
+  int turn;
+  int running;
+  int started;
+  osPthreadMutex lock;
+  ssem_t ready;
+  osPthread thread;
+  HSIPCORE hClient;
+};
+
+static struct SDemoRtpQueue g_rtpQueue;
+
+static int rtpQueued(void) {
+  int index;
+  int total = 0;
+  for (index = 0; index < demoPullCount; index++) total += g_rtpQueue.lanes[index].count;
+  return total;
+}
+
+static void *sendRtpThread(void *arg) {
+  (void)arg;
+  for (;;) {
+    struct SDemoRtp packet;
+    struct SSipCoreMediaUnit unit;
+    struct SDemoRtpLane *pLane = NULL;
+    HSIPCORE hClient;
+    int index;
+    int lane;
+    ssem_wait(&g_rtpQueue.ready);
+    osThreadMutexLock(&g_rtpQueue.lock);
+    if (!g_rtpQueue.running && rtpQueued() == 0) {
+      osThreadMutexUnlock(&g_rtpQueue.lock);
+      break;
+    }
+    for (index = 0; index < demoPullCount; index++) {
+      lane = g_rtpQueue.turn;
+      g_rtpQueue.turn++;
+      if (g_rtpQueue.turn >= demoPullCount) g_rtpQueue.turn = 0;
+      if (g_rtpQueue.lanes[lane].count == 0) continue;
+      pLane = &g_rtpQueue.lanes[lane];
+      break;
+    }
+    if (pLane == NULL) {
+      osThreadMutexUnlock(&g_rtpQueue.lock);
+      continue;
+    }
+    packet = pLane->slots[pLane->readIndex];
+    pLane->readIndex++;
+    if (pLane->readIndex >= demoRtpCap) pLane->readIndex = 0;
+    pLane->count--;
+    hClient = g_rtpQueue.hClient;
+    osThreadMutexUnlock(&g_rtpQueue.lock);
+    if (hClient == NULL || packet.length < 12) continue;
+    memset(&unit, 0, sizeof(unit));
+    unit.unitType = SIPCORE_MEDIA_UNIT_RTP;
+    unit.data = packet.data;
+    unit.dataSize = packet.length;
+    sdSipCoreSubmitMedia(hClient, packet.playId, &unit);
+  }
+  return NULL;
+}
+
+static int startRtpQueue(void) {
+  memset(&g_rtpQueue, 0, sizeof(g_rtpQueue));
+  if (osThreadMutexInit(&g_rtpQueue.lock, NULL) != 0) return 0;
+  if (ssem_init(&g_rtpQueue.ready, 0, 0) != 0) {
+    osThreadMutexDestroy(&g_rtpQueue.lock);
+    return 0;
+  }
+  g_rtpQueue.running = 1;
+  if (osThreadCreate(&g_rtpQueue.thread, NULL, sendRtpThread, NULL) != 0) {
+    g_rtpQueue.running = 0;
+    ssem_destroy(&g_rtpQueue.ready);
+    osThreadMutexDestroy(&g_rtpQueue.lock);
+    return 0;
+  }
+  g_rtpQueue.started = 1;
+  return 1;
+}
+
+static void stopRtpQueue(void) {
+  int index;
+  if (!g_rtpQueue.started) return;
+  osThreadMutexLock(&g_rtpQueue.lock);
+  g_rtpQueue.running = 0;
+  for (index = 0; index < demoPullCount; index++) g_rtpQueue.lanes[index].count = 0;
+  g_rtpQueue.hClient = NULL;
+  osThreadMutexUnlock(&g_rtpQueue.lock);
+  ssem_post(&g_rtpQueue.ready);
+  osThreadJoin(g_rtpQueue.thread, NULL);
+  g_rtpQueue.started = 0;
+  ssem_destroy(&g_rtpQueue.ready);
+  osThreadMutexDestroy(&g_rtpQueue.lock);
+}
+
+/* 按 streamId 拷进对应队列。这一路满了就丢。 */
+static void enqueueRtp(size_t streamId, const struct SSipCoreMediaUnit *unit) {
+  struct SDemoRtpLane *pLane;
+  struct SDemoRtp *pSlot;
+  uint64_t playId = 0;
+  int index;
+  int lane = -1;
+  if (unit == NULL || unit->data == NULL || !g_rtpQueue.started) return;
+  if (unit->unitType != SIPCORE_MEDIA_UNIT_RTP || unit->dataSize < 12 || unit->dataSize > demoRtpBytes) return;
+  if (!g_pullLockReady) return;
+  osThreadMutexLock(&g_pullLock);
+  for (index = 0; index < demoPullCount; index++) {
+    if (g_pulls[index].streamId != (uint64_t)streamId) continue;
+    playId = g_pulls[index].playId;
+    lane = index;
+    break;
+  }
+  osThreadMutexUnlock(&g_pullLock);
+  if (playId == 0 || lane < 0) return;
+  osThreadMutexLock(&g_rtpQueue.lock);
+  pLane = &g_rtpQueue.lanes[lane];
+  if (!g_rtpQueue.running || pLane->count >= demoRtpCap) {
+    osThreadMutexUnlock(&g_rtpQueue.lock);
+    return;
+  }
+  pSlot = &pLane->slots[pLane->writeIndex];
+  pSlot->playId = playId;
+  pSlot->length = unit->dataSize;
+  memcpy(pSlot->data, unit->data, unit->dataSize);
+  pLane->writeIndex++;
+  if (pLane->writeIndex >= demoRtpCap) pLane->writeIndex = 0;
+  pLane->count++;
+  osThreadMutexUnlock(&g_rtpQueue.lock);
+  ssem_post(&g_rtpQueue.ready);
+}
+
+/* Init。{} 可以。
  * {
- *   "log": {                    // 可省略
- *     "level": "info",          // 可省略。trace / debug / info / warn / error。默认 info
- *     "file": true              // 可省略，默认 true。false 只打到控制台，不写 logs/
+ *   "log": {               // 可省略
+ *     "level": "info",     // 可省略。fatal / error / warn / info / debug / trace / dump。默认 info
+ *     "file": true         // 可省略。默认 true，写 logs/。false 只打到控制台，不写 logs/
  *   }
  * }
  */
@@ -48,21 +205,28 @@ static const char *g_initJson =
     "  }\n"
     "}";
 
-/* sdSipCoreOpen，只用于 Server。取值来自现场 [server]。
- * sipIp 可省略，现场为空，这里没写。
+/* Server Open。现场 [server]、[uac0]。[uac1] 打开后追加。
  * {
- *   "serverId": "35080000002000000001", // 必填。本级 20 位编码
+ *   "serverId": "35080000002000000001", // 必填。本级编码
  *   "realm": "3508000000",              // 必填。Digest 域
  *   "local": {                          // 必填
  *     "ip": "192.168.10.170",           // 必填。监听地址
  *     "port": 5060                      // 必填。1～65535
  *   },
- *   "transport": "udp",                 // 可写。库不读，固定 UDP
- *   "expires": 3600,                    // 可省略，默认 3600。1～604800 秒
- *   "heartbeat": 60,                    // 可省略，默认 60。1～86400 秒
- *   "heartbeatRetry": 3,                // 可省略，默认 3。1～30
- *   "authenticate": true,               // 可省略，默认 false。true 时未带 Authorization 回 401
+ *   "transport": "udp",                 // 库不读，固定 UDP
+ *   "expires": 3600,                    // 可省略。默认 3600。1～604800 秒
+ *   "heartbeat": 60,                    // 可省略。默认 60。1～86400 秒
+ *   "heartbeatRetry": 3,                // 可省略。默认 3。1～30
+ *   "authenticate": true,               // 可省略。默认 false
+ *   "password": "12345678a",            // 可省略。默认 sdwl@2018
+ *   "uacs": [                           // 可省略。没有下级就不写。最多 64 条
+ *     {
+ *       "deviceId": "35080000001320000191", // 必填
+ *       "enable": true                      // 必填。false 不准入
+ *     }
+ *   ]
  * }
+ * 设备 password 空则用上面的 password。securityLevel、algorithm、keyVersion 可省略。
  */
 static const char *g_serverOpenJson =
     "{\n"
@@ -77,34 +241,28 @@ static const char *g_serverOpenJson =
     "  \"heartbeat\": 60,\n"
     "  \"heartbeatRetry\": 3,\n"
     "  \"authenticate\": true,\n"
-    "  \"password\": \"12345678a\"\n"
-    "}";
-
-/* SIPCORE_COMMAND_SERVER_SET_ADMISSION。整份替换准入。口令不进事件和日志。
- * 现场启用的 [uac0]、[uac1]。这两路没有单独口令。
- * 某台没写 password，用 Open 的共享密钥。写了 password，这台注册以它自己的口令为准。
- * {
- *   "uacs": [                                // 必填。最多 64 条，deviceId 不可重复
- *     {
- *       "deviceId": "35080000001320000191",  // 必填
- *       "enable": true                       // 必填。false 不准入
- *                                            // password 可省略。没写用共享密钥，写了以这台为准
- *     },
- *     {
- *       "deviceId": "35080000001320000010",  // 必填。与上一项字段相同
- *       "enable": true                       // 必填
- *     }
- *   ]
- * }
- * securityLevel、algorithm、keyVersion 可省略。库会保存，当前不参与准入。
- */
-static const char *g_admissionJson =
-    "{\n"
+    "  \"password\": \"12345678a\",\n"
     "  \"uacs\": [\n"
     "    {\n"
     "      \"deviceId\": \"35080000001320000191\",\n"
     "      \"enable\": true\n"
-    "    },\n"
+    "    }\n"
+    "  ]\n"
+    "}";
+
+/* UPSERT_UAC。打开后按 deviceId 追加，不删已有设备。
+ * {
+ *   "uacs": [                               // 必填。最多 64 条
+ *     {
+ *       "deviceId": "35080000001320000010", // 必填
+ *       "enable": true                      // 可省略。默认 true
+ *     }
+ *   ]
+ * }
+ */
+static const char *g_admissionJson =
+    "{\n"
+    "  \"uacs\": [\n"
     "    {\n"
     "      \"deviceId\": \"35080000001320000010\",\n"
     "      \"enable\": true\n"
@@ -112,42 +270,38 @@ static const char *g_admissionJson =
     "  ]\n"
     "}";
 
-/* Client 的 sdSipCoreOpen。句柄已 Create、尚未打开。成功只表示这一轮已打开，不发 REGISTER。
- * 取值来自现场 [platform0]、[info]、启用的 [catalogItem0]。通道2不在这里，打开后用 UPSERT_ROUTE 追加。
- * userAgent 不在配置里，写 sdSipCoreDemo。
- * NULL、空串、{} 都不行。打开后再发 CLIENT_REGISTER，json 为 NULL。完成看 CLIENT_REGISTER_STATE。
+/* Client Open。只打开，不发 REGISTER。通道2 打开后追加。
  * {
- *   "deviceId": "13020000001180000011",      // 必填。本级向上注册的编码
- *   "name": "sdSipCoreDemo",                 // 可省略。目录第一项名称，空则用 deviceId
- *   "manufacturer": "SDWL",                  // 可省略。目录第一项厂商
- *   "model": "sdSipCoreDemo",                // 可省略。目录第一项型号
- *   "password": "12345678a",               // 向上注册应写。省略时为空口令。库取走，不进事件
- *   "userAgent": "sdSipCoreDemo",            // 可省略
- *   "id": "platform0",                       // 必填。这一路 Client 的名字，事件里的 platformId
- *   "platform": {                            // 必填
- *     "id": "13020000002000000101",          // 必填。上级编码
- *     "ip": "192.168.4.40",                  // 必填。上级地址。空则库拒绝
- *     "port": 5060                           // 可省略，默认 5060
+ *   "deviceId": "13020000001180000011", // 必填。本级编码
+ *   "name": "sdSipCoreDemo",            // 可省略。空则用 deviceId
+ *   "manufacturer": "SDWL",             // 可省略
+ *   "model": "sdSipCoreDemo",           // 可省略
+ *   "password": "12345678a",            // 可省略。空口令。
+ *   "userAgent": "sdSipCoreDemo",       // 可省略。默认 sdsipsignal
+ *   "id": "platform0",                  // 必填。事件里的 platformId
+ *   "platform": {                       // 必填
+ *     "id": "13020000002000000101",     // 必填。上级编码
+ *     "ip": "192.168.4.40",             // 必填。空则拒绝
+ *     "port": 5060                      // 可省略。默认 5060。1～65535
  *   },
- *   "local": {                               // 本例写明。省略 local.ip 时不指定本机地址，由系统按对端选一次
- *     "ip": "192.168.4.170",                 // 可省略。写出则绑定这个地址，报文也用它
- *     "port": 21234                          // 写了 ip 时必填。0 表示系统分配
+ *   "local": {                          // 可省略。省略时由系统按对端选一次
+ *     "ip": "192.168.4.170",            // 写出则绑定，报文也用它
+ *     "port": 21234                     // 写了 ip 则必填。0～65535，0 为系统分配
  *   },
- *   "realm": "1302000000",                   // 可省略。省略时取 platform.id 前 10 位
- *   "expires": 3600,                         // 可省略，默认 3600
- *   "heartbeat": 60,                         // 可省略，默认 60
- *   "heartbeatRetry": 3,                     // 可省略，默认 3
- *   "routes": [                              // 可省略。没有通道时省略或 []。本示例只写通道1
+ *   "realm": "1302000000",              // 可省略。默认 platform.id 前 10 位
+ *   "expires": 3600,                    // 可省略。默认 3600。1～604800 秒
+ *   "heartbeat": 60,                    // 可省略。默认 60。1～86400 秒
+ *   "heartbeatRetry": 3,                // 可省略。默认 3。1～30
+ *   "routes": [                         // 可省略。点播映射。最多 63 条。没有通道则省略或 []
  *     {
- *       "channelId": "13020000001310000001", // 必填。上级点播和目录里的通道编码
- *       "deviceId": "35080000001320000191",  // 必填。下级注册编码
- *       "sourceChannelId": "35080000001320000191", // 可省略，默认等于 deviceId。向下 INVITE 的通道
- *       "name": "通道1"                      // 可省略。空则目录名称用 channelId
- *                                            // mode 不写。省略时库按 gateway 把 RTP 交给调用方
+ *       "channelId": "13020000001310000001", // 必填。上级通道
+ *       "deviceId": "35080000001320000191",  // 必填。下级编码
+ *       "sourceChannelId": "35080000001320000191", // 可省略。默认 deviceId
+ *       "name": "通道1"                   // 可省略。空则用 channelId
  *     }
  *   ]
  * }
- * 路由项上的 manufacturer、model 可省略。没有时用本平台已保存的值。
+ * mode 不写，按 gateway。manufacturer、model 空则用本平台已有值。
  */
 static const char *g_platformJson =
     "{\n"
@@ -181,23 +335,28 @@ static const char *g_platformJson =
     "  ]\n"
     "}";
 
-/* SIPCORE_COMMAND_CLIENT_UPSERT_ROUTE。Client 已经打开之后追加或替换。
- * 一条路由对象按 channelId 合并：没有就追加，已有就替换。其它通道不动。
- * 带 routes 时变成整表替换，这里不带。必须已经打开，否则 WRONG_STATE。
- * 成功后库按新表重发目录。现场 [catalogItem1]。
+/* UPSERT_ROUTE。打开后按 channelId 追加或替换，其它通道不动。
  * {
- *   "channelId": "13020000001310000002",     // 必填。上级点播和目录里的通道编码
- *   "deviceId": "35080000001320000010",      // 必填。下级注册编码
- *   "sourceChannelId": "35080000001320000010", // 可省略，默认等于 deviceId
- *   "name": "通道2"                          // 可省略。空则目录名称用 channelId
+ *   "routes": [
+ *     {
+ *       "channelId": "13020000001310000002", // 必填。上级通道
+ *       "deviceId": "35080000001320000010",  // 必填。下级编码
+ *       "sourceChannelId": "35080000001320000010", // 可省略。默认 deviceId
+ *       "name": "通道2"                      // 可省略。空则用 channelId
+ *     }
+ *   ]
  * }
  */
 static const char *g_upsertRouteJson =
     "{\n"
-    "  \"channelId\": \"13020000001310000002\",\n"
-    "  \"deviceId\": \"35080000001320000010\",\n"
-    "  \"sourceChannelId\": \"35080000001320000010\",\n"
-    "  \"name\": \"通道2\"\n"
+    "  \"routes\": [\n"
+    "    {\n"
+    "      \"channelId\": \"13020000001310000002\",\n"
+    "      \"deviceId\": \"35080000001320000010\",\n"
+    "      \"sourceChannelId\": \"35080000001320000010\",\n"
+    "      \"name\": \"通道2\"\n"
+    "    }\n"
+    "  ]\n"
     "}";
 
 struct SDemoApp {
@@ -207,8 +366,6 @@ struct SDemoApp {
 
 static struct SDemoApp g_app;
 static volatile int g_stop;
-/* 演示只记住最近一路已经接受的点播。收到 RTP 就交给这一路。 */
-static uint64_t g_playId;
 
 static void setupConsole(void) {
   osSetConsoleOutputUtf8();
@@ -280,6 +437,31 @@ static int jsonNumber(const char *pJson, size_t length, const char *pKey, int *p
   return 1;
 }
 
+static int jsonUint64(const char *pJson, size_t length, const char *pKey, uint64_t *pValue) {
+  char pattern[80];
+  const char *pAt;
+  const char *pEnd;
+  int written;
+  uint64_t value = 0;
+  int any = 0;
+  if (pValue == NULL) return 0;
+  written = snprintf(pattern, sizeof(pattern), "\"%s\":", pKey);
+  if (written <= 0 || written >= (int)sizeof(pattern)) return 0;
+  pAt = findText(pJson, length, pattern);
+  if (pAt == NULL) return 0;
+  pAt += written;
+  pEnd = pJson + length;
+  while (pAt < pEnd && (*pAt == ' ' || *pAt == '\t')) pAt++;
+  while (pAt < pEnd && *pAt >= '0' && *pAt <= '9') {
+    value = value * 10u + (uint64_t)(*pAt - '0');
+    pAt++;
+    any = 1;
+  }
+  if (!any) return 0;
+  *pValue = value;
+  return 1;
+}
+
 static const char *eventName(size_t id) {
   if (id == SIPCORE_EVENT_SERVER_DEVICE) return "SERVER_DEVICE";
   if (id == SIPCORE_EVENT_SERVER_CATALOG) return "SERVER_CATALOG";
@@ -292,20 +474,20 @@ static const char *eventName(size_t id) {
 }
 
 static const char *commandName(ESipCoreCommand command) {
-  if (command == SIPCORE_COMMAND_SERVER_SET_ADMISSION) return "SERVER_SET_ADMISSION";
-  if (command == SIPCORE_COMMAND_SERVER_OPEN_STREAM) return "SERVER_OPEN_STREAM";
-  if (command == SIPCORE_COMMAND_CLIENT_REGISTER) return "CLIENT_REGISTER";
-  if (command == SIPCORE_COMMAND_CLIENT_UPSERT_ROUTE) return "CLIENT_UPSERT_ROUTE";
+  if (command == SIPCORE_CMD_SERVER_SET_ADMISSION) return "SERVER_SET_ADMISSION";
+  if (command == SIPCORE_CMD_SERVER_UPSERT_UAC) return "SERVER_UPSERT_UAC";
+  if (command == SIPCORE_CMD_SERVER_OPEN_STREAM) return "SERVER_OPEN_STREAM";
+  if (command == SIPCORE_CMD_CLIENT_REGISTER) return "CLIENT_REGISTER";
+  if (command == SIPCORE_CMD_CLIENT_UPSERT_ROUTE) return "CLIENT_UPSERT_ROUTE";
   return "UNKNOWN";
 }
 
-/* 库把 SERVER_DEVICE.regState 写成数字，不是 "registered" 这种字符串。 */
 static const char *regStateName(int state) {
-  if (state == 0) return "idle";
-  if (state == 1) return "registering";
-  if (state == 2) return "registered";
-  if (state == 3) return "rejected";
-  if (state == 4) return "expired";
+  if (state == DEMO_REG_IDLE) return "idle";
+  if (state == DEMO_REG_REGISTERING) return "registering";
+  if (state == DEMO_REG_REGISTERED) return "registered";
+  if (state == DEMO_REG_REJECTED) return "rejected";
+  if (state == DEMO_REG_EXPIRED) return "expired";
   return "unknown";
 }
 
@@ -349,37 +531,27 @@ static int32_t sendCommand(HSIPCORE handle, const char *pRole, ESipCoreCommand c
   return code;
 }
 
-/* 库把下级 RTP 交到这里。演示只提交给最近一路已接受的点播。 */
+/* 收包线程调用。unit->data 只在这次回调内有效，马上拷走。 */
 static void onRtp(size_t userData, size_t streamId, const struct SSipCoreMediaUnit *unit) {
-  struct SDemoApp *pApp = (struct SDemoApp *)(uintptr_t)userData;
-  (void)streamId;
-  if (pApp == NULL || pApp->hClient == NULL || g_playId == 0 || unit == NULL) return;
-  if (unit->unitType != SIPCORE_MEDIA_UNIT_RTP || unit->data == NULL) return;
-  sdSipCoreSubmitMedia(pApp->hClient, g_playId, unit);
+  (void)userData;
+  enqueueRtp(streamId, unit);
 }
 
-/* SIPCORE_COMMAND_SERVER_OPEN_STREAM。同一 deviceId + channelId 已有流时复用，不再发 INVITE。
- * channelId 用源通道，等于 route 的 sourceChannelId。现场这两路与 deviceId 相同。
+/* OPEN_STREAM。regState 为 DEMO_REG_REGISTERED 才发。同一设备、同一源通道已有流则复用。
  * {
- *   "deviceId": "35080000001320000191",      // 必填
- *   "channelId": "35080000001320000191"      // 必填
+ *   "deviceId": "35080000001320000191", // 必填。下级编码
+ *   "channelId": "35080000001320000191" // 必填。源通道
  * }
- * 成功时 respJson：
+ * 应答。新流：
  * {
- *   "streamId": 1,                           // 库内流编号
- *   "state": "opening",                      // opening / sip_answered / rtp_flowing / failed / closed
- *   "refs": 1,
- *   "mediaIp": "192.168.10.170",             // 写入 SDP 的收流地址
- *   "mediaPort": 17000                       // 写进向下 INVITE 的收流端口
+ *   "streamId": 65537,               // 高 16 位代数从 1 起，低 16 位是槽位加 1。第一路 65537，第二路 65538。重试不换
+ *   "state": "opening",              // 新流固定 opening。复用时是当前状态
+ *   "refs": 1,                       // 新流为 1。复用时是当前引用
+ *   "mediaIp": "192.168.10.170",     // 收流地址。没写 media.ip 时用 local.ip
+ *   "mediaPort": 17000               // 实际绑到的端口。没写 media.port 时从 17000 起
  * }
- * 回调里可以发命令，不能 Close / Destroy。事件 JSON 只在本次回调内有效。
- *
- * SERVER_DEVICE：event、deviceId、regState、expiresIn、contactIp、contactPort
- *   regState 是数字：0 idle、1 registering、2 registered、3 rejected、4 expired
- * SERVER_CATALOG：event、deviceId、body、bodySize。本示例不查目录
- * STREAM_STATE：event、streamId、deviceId、channelId、state、code、refs、mediaIp、mediaPort
- *   state 为 opening、sip_answered、rtp_flowing、failed、closed
- * PLAY_STATE：event、platformId、playId、channelId、state、mode、code、reason
+ * SERVER_DEVICE.regState：DEMO_REG_IDLE、DEMO_REG_REGISTERING、DEMO_REG_REGISTERED、DEMO_REG_REJECTED、DEMO_REG_EXPIRED。
+ * STREAM_STATE.state：opening、sip_answered、rtp_flowing、failed、closed。
  */
 static int openRegisteredStream(struct SDemoApp *pApp, const char *pJson, size_t infoSize) {
   char deviceId[40];
@@ -396,14 +568,26 @@ static int openRegisteredStream(struct SDemoApp *pApp, const char *pJson, size_t
   for (index = 0; index < count; index++) {
     struct SDemoPull *pPull = &g_pulls[index];
     if (strcmp(deviceId, pPull->pDeviceId) != 0) continue;
-    if (regState != 2) {
+    if (regState != DEMO_REG_REGISTERED) {
+      if (g_pullLockReady) osThreadMutexLock(&g_pullLock);
       pPull->opened = 0;
+      pPull->streamId = 0;
+      pPull->playId = 0;
+      if (g_pullLockReady) osThreadMutexUnlock(&g_pullLock);
       return 0;
     }
     if (pPull->opened) return 0;
-    snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\",\n  \"channelId\": \"%s\"\n}", pPull->pDeviceId, pPull->pChannelId);
-    code = sendCommand(pApp->hServer, "Server", SIPCORE_COMMAND_SERVER_OPEN_STREAM, json, resp, (int32_t)sizeof(resp));
-    if (code == SD_SIP_CORE_OK) pPull->opened = 1;
+    snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\",\n  \"channelId\": \"%s\"\n}", pPull->pDeviceId, pPull->pSourceChannelId);
+    code = sendCommand(pApp->hServer, "Server", SIPCORE_CMD_SERVER_OPEN_STREAM, json, resp, (int32_t)sizeof(resp));
+    if (code == SD_SIP_CORE_OK) {
+      uint64_t streamId = 0;
+      if (jsonUint64(resp, strlen(resp), "streamId", &streamId) && streamId != 0) {
+        if (g_pullLockReady) osThreadMutexLock(&g_pullLock);
+        pPull->opened = 1;
+        pPull->streamId = streamId;
+        if (g_pullLockReady) osThreadMutexUnlock(&g_pullLock);
+      }
+    }
     return 0;
   }
   return 0;
@@ -427,11 +611,8 @@ static int onServerEvent(size_t userData, size_t id, const void *info, size_t in
   }
 }
 
-/* CLIENT_REGISTER_STATE：event、state、code、expiresIn、algorithm、sipStatus、reason
- *   state 为 registering、registered、rejected、expired、idle
- * CLIENT_LINK_STATE：event、state、registerState、code。state 为 online 或 offline
- * CLIENT_CATALOG_UPDATED：event、channelCount、code
- * PLAY_STATE：event、platformId、playId、channelId、state、mode、code、reason
+/* REGISTER_STATE.state：registering、registered、rejected、expired、idle。
+ * LINK_STATE.state：online、offline。CATALOG_UPDATED 带 channelCount、code。
  */
 static int onClientEvent(size_t userData, size_t id, const void *info, size_t infoSize) {
   const char *pJson = (const char *)info;
@@ -445,12 +626,46 @@ static int onClientEvent(size_t userData, size_t id, const void *info, size_t in
   case SIPCORE_EVENT_CLIENT_CATALOG_UPDATED:
     return 0;
   case SIPCORE_EVENT_PLAY_STATE: {
+    /* PLAY_STATE。JSON 只在本次回调内有效。
+     * {
+     *   "event": "PLAY_STATE",
+     *   "platformId": "platform0",           // Open 的 id
+     *   "playId": 65537,                     // 算法同 streamId。第一路 65537，第二路 65538
+     *   "channelId": "13020000001310000001", // 上级通道，对 pCatalogChannelId
+     *   "state": "accepted",                 // incoming、preparing、accepted、streaming、closed、failed
+     *   "code": 200,                         // accepted 为 200。失败可为 480。其余多为 0
+     *   "reason": "",                        // 失败原因。空串也会写出
+     *   "mode": "gateway"                    // 路由没写 mode 时是 gateway
+     * }
+     * accepted、streaming 记下 playId。closed、failed 清掉。
+     */
     char state[40];
-    int playId = 0;
-    if (!jsonNumber(pJson, infoSize, "playId", &playId) || playId <= 0) return 0;
+    char channelId[40];
+    uint64_t playId = 0;
+    int index;
+    int count;
+    int bind;
+    if (!jsonUint64(pJson, infoSize, "playId", &playId) || playId == 0) return 0;
     if (!copyJsonString(pJson, infoSize, "state", state, (int)sizeof(state))) return 0;
-    if (strcmp(state, "accepted") == 0 || strcmp(state, "streaming") == 0) g_playId = (uint64_t)playId;
-    else if (strcmp(state, "closed") == 0 || strcmp(state, "failed") == 0) g_playId = 0;
+    if (!copyJsonString(pJson, infoSize, "channelId", channelId, (int)sizeof(channelId))) return 0;
+    bind = strcmp(state, "accepted") == 0 || strcmp(state, "streaming") == 0;
+    if (!bind && strcmp(state, "closed") != 0 && strcmp(state, "failed") != 0) return 0;
+    if (!g_pullLockReady) return 0;
+    osThreadMutexLock(&g_pullLock);
+    count = (int)(sizeof(g_pulls) / sizeof(g_pulls[0]));
+    for (index = 0; index < count; index++) {
+      struct SDemoPull *pPull = &g_pulls[index];
+      if (bind) {
+        if (strcmp(channelId, pPull->pCatalogChannelId) != 0) continue;
+        pPull->playId = playId;
+        break;
+      }
+      if (pPull->playId == playId) {
+        pPull->playId = 0;
+        break;
+      }
+    }
+    osThreadMutexUnlock(&g_pullLock);
     return 0;
   }
   default:
@@ -465,25 +680,40 @@ static int openClient(struct SDemoApp *pApp) {
     fprintf(stderr, "创建上级客户端失败 %d %s\n", code, sdSipCoreErrorText(code));
     return 0;
   }
+  if (g_rtpQueue.started) {
+    osThreadMutexLock(&g_rtpQueue.lock);
+    g_rtpQueue.hClient = pApp->hClient;
+    osThreadMutexUnlock(&g_rtpQueue.lock);
+  }
   printf("[打开] Client Open\n%s\n", g_platformJson);
   fflush(stdout);
   code = sdSipCoreOpen(pApp->hClient, g_platformJson);
   if (code != SD_SIP_CORE_OK) {
     fprintf(stderr, "[打开] Client Open 失败 %d %s\n", code, sdSipCoreErrorText(code));
+    if (g_rtpQueue.started) {
+      osThreadMutexLock(&g_rtpQueue.lock);
+      g_rtpQueue.hClient = NULL;
+      osThreadMutexUnlock(&g_rtpQueue.lock);
+    }
     sdSipCoreDestroy(&pApp->hClient);
     return 0;
   }
   printf("[打开] Client Open 完成\n");
   fflush(stdout);
-  sendCommand(pApp->hClient, "Client", SIPCORE_COMMAND_CLIENT_REGISTER, NULL, NULL, 0);
-  code = sendCommand(pApp->hClient, "Client", SIPCORE_COMMAND_CLIENT_UPSERT_ROUTE, g_upsertRouteJson, NULL, 0);
+  sendCommand(pApp->hClient, "Client", SIPCORE_CMD_CLIENT_REGISTER, NULL, NULL, 0);
+  code = sendCommand(pApp->hClient, "Client", SIPCORE_CMD_CLIENT_UPSERT_ROUTE, g_upsertRouteJson, NULL, 0);
   return code == SD_SIP_CORE_OK;
 }
 
 static void shutdownCore(struct SDemoApp *pApp, int inited) {
+  stopRtpQueue();
   if (pApp->hClient != NULL) sdSipCoreDestroy(&pApp->hClient);
   if (pApp->hServer != NULL) sdSipCoreDestroy(&pApp->hServer);
   if (inited) sdSipCoreDeinit();
+  if (g_pullLockReady) {
+    osThreadMutexDestroy(&g_pullLock);
+    g_pullLockReady = 0;
+  }
 }
 
 static void printUsage(const char *pArgv0) {
@@ -492,7 +722,7 @@ static void printUsage(const char *pArgv0) {
   fprintf(stderr,
           "用法: %s [--server] [--client]\n"
           "  不加参数时 Server 和 Client 一起运行。\n"
-          "  --server  只监听 10.168.1.210:5060，并下发准入\n"
+          "  --server  只监听 10.168.1.210:5060。Open 带上一台，再追加 35080000001320000010\n"
           "  --client  只从 10.168.1.210:21234 向 10.168.1.210:15060 注册\n"
           "JSON 取自现场 sdSecureGateway.cfg。Ctrl+C 结束。\n",
           pName);
@@ -528,9 +758,20 @@ int main(int argc, char **argv) {
     enableClient = 1;
   }
 
+  memset(&g_app, 0, sizeof(g_app));
+  if (osThreadMutexInit(&g_pullLock, NULL) != 0) {
+    fprintf(stderr, "创建拉流表锁失败\n");
+    return 1;
+  }
+  g_pullLockReady = 1;
+  if (!startRtpQueue()) {
+    fprintf(stderr, "创建 RTP 发送队列失败\n");
+    shutdownCore(&g_app, 0);
+    return 1;
+  }
+
   sdInstallStopHandler(onStop);
 
-  memset(&g_app, 0, sizeof(g_app));
   if (enableServer) printf("Server 监听 10.168.1.210:5060。下级注册后按源通道拉流。\n");
   if (enableClient) printf("Client 本机 10.168.1.210:21234，向上级 10.168.1.210:15060 注册。\n");
   printf("Ctrl+C 结束。\n");
@@ -557,7 +798,8 @@ int main(int argc, char **argv) {
       shutdownCore(&g_app, inited);
       return 1;
     }
-    code = sendCommand(g_app.hServer, "Server", SIPCORE_COMMAND_SERVER_SET_ADMISSION, g_admissionJson, NULL, 0);
+    /* 动态追加 35080000001320000010，不替换 Open 里已有的设备。 */
+    code = sendCommand(g_app.hServer, "Server", SIPCORE_CMD_SERVER_UPSERT_UAC, g_admissionJson, NULL, 0);
     if (code != SD_SIP_CORE_OK) {
       shutdownCore(&g_app, inited);
       return 1;

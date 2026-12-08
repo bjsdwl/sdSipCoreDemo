@@ -56,28 +56,28 @@ typedef enum {
  * 保留项返回 SIPCORE_ERR_NOT_SUPPORTED。
  */
 typedef enum {
-  SIPCORE_COMMAND_CLIENT_REGISTER = 1,                 /**< Client。发起注册。 */
-  SIPCORE_COMMAND_CLIENT_UNREGISTER = 2,               /**< 保留。未实现。 */
-  SIPCORE_COMMAND_CLIENT_UPDATE_CATALOG = 3,           /**< Client。提交目录快照。 */
-  SIPCORE_COMMAND_CLIENT_ANSWER_QUERY = 4,             /**< 保留。未实现。 */
-  SIPCORE_COMMAND_CLIENT_REGISTER_CONFIRM = 5,         /**< 保留。未实现。 */
-  SIPCORE_COMMAND_CLIENT_SECURITY_CONTROL_RESPOND = 6, /**< 保留。未实现。 */
-  SIPCORE_COMMAND_CLIENT_PLAY_PREPARE = 7,             /**< 保留。未实现。 */
-  SIPCORE_COMMAND_CLIENT_PLAY_ACCEPT = 8,              /**< Client。接受点播并回 200。 */
-  SIPCORE_COMMAND_CLIENT_PLAY_REJECT = 9,              /**< Client。拒绝点播。 */
-  SIPCORE_COMMAND_CLIENT_PLAY_CLOSE = 10,              /**< Client。关闭点播会话。 */
-  SIPCORE_COMMAND_CLIENT_SET_PLATFORM = 11,            /**< Client。设置平台、打开并注册。 */
-  SIPCORE_COMMAND_CLIENT_SET_ROUTES = 12,              /**< Client。整份替换路由。 */
-  SIPCORE_COMMAND_CLIENT_UPSERT_ROUTE = 13,            /**< Client。增加或替换路由。 */
-  SIPCORE_COMMAND_CLIENT_REMOVE_ROUTE = 14,            /**< Client。按 channelId 删除路由。 */
-  SIPCORE_COMMAND_SERVER_SET_ADMISSION = 32,           /**< Server。整份替换准入。 */
-  SIPCORE_COMMAND_SERVER_QUERY_CATALOG = 33,           /**< Server。向一台下级要目录。 */
-  SIPCORE_COMMAND_SERVER_OPEN_STREAM = 34,             /**< Server。打开或复用一路下级流。 */
-  SIPCORE_COMMAND_SERVER_CLOSE_STREAM = 35,            /**< Server。释放一路流。 */
-  SIPCORE_COMMAND_SERVER_OPEN_BRIDGE = 36,             /**< Server。为一路流打开透明桥出口。 */
-  SIPCORE_COMMAND_SERVER_CLOSE_BRIDGE = 37,            /**< Server。关闭一条透明桥出口。 */
-  SIPCORE_COMMAND_SERVER_UPSERT_UAC = 38,              /**< Server。增加或更新准入设备。 */
-  SIPCORE_COMMAND_SERVER_REMOVE_UAC = 39               /**< Server。按 deviceId 移出准入设备。 */
+  SIPCORE_CMD_CLIENT_REGISTER = 1,                 /**< Client。发起注册。 */
+  SIPCORE_CMD_CLIENT_UNREGISTER = 2,               /**< 保留。未实现。 */
+  SIPCORE_CMD_CLIENT_UPDATE_CATALOG = 3,           /**< Client。提交目录快照。 */
+  SIPCORE_CMD_CLIENT_ANSWER_QUERY = 4,             /**< 保留。未实现。 */
+  SIPCORE_CMD_CLIENT_REGISTER_CONFIRM = 5,         /**< 保留。未实现。 */
+  SIPCORE_CMD_CLIENT_SECURITY_CONTROL_RESPOND = 6, /**< 保留。未实现。 */
+  SIPCORE_CMD_CLIENT_PLAY_PREPARE = 7,             /**< 保留。未实现。 */
+  SIPCORE_CMD_CLIENT_PLAY_ACCEPT = 8,              /**< Client。接受点播并回 200。 */
+  SIPCORE_CMD_CLIENT_PLAY_REJECT = 9,              /**< Client。拒绝点播。 */
+  SIPCORE_CMD_CLIENT_PLAY_CLOSE = 10,              /**< Client。关闭点播会话。 */
+  SIPCORE_CMD_CLIENT_SET_PLATFORM = 11,            /**< Client。设置平台、打开并注册。 */
+  SIPCORE_CMD_CLIENT_SET_ROUTES = 12,              /**< Client。整份替换路由。 */
+  SIPCORE_CMD_CLIENT_UPSERT_ROUTE = 13,            /**< Client。{"routes":[...]} 按 channelId 增加或替换。 */
+  SIPCORE_CMD_CLIENT_REMOVE_ROUTE = 14,            /**< Client。{"routes":[...]} 按 channelId 删除。 */
+  SIPCORE_CMD_SERVER_SET_ADMISSION = 32,           /**< Server。运行中整份替换准入。 */
+  SIPCORE_CMD_SERVER_QUERY_CATALOG = 33,           /**< Server。向一台下级要目录。 */
+  SIPCORE_CMD_SERVER_OPEN_STREAM = 34,             /**< Server。打开或复用一路下级流。 */
+  SIPCORE_CMD_SERVER_CLOSE_STREAM = 35,            /**< Server。释放一路流。 */
+  SIPCORE_CMD_SERVER_OPEN_BRIDGE = 36,             /**< Server。为一路流打开透明桥出口。 */
+  SIPCORE_CMD_SERVER_CLOSE_BRIDGE = 37,            /**< Server。关闭一条透明桥出口。 */
+  SIPCORE_CMD_SERVER_UPSERT_UAC = 38,              /**< Server。增加或更新准入设备。 */
+  SIPCORE_CMD_SERVER_REMOVE_UAC = 39               /**< Server。按 deviceId 移出准入设备。 */
 } ESipCoreCommand;
 
 /** @brief 事件回调的 id。info 是本次回调内有效的 UTF-8 JSON。保留项当前不发出。 */
