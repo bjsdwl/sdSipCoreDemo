@@ -1,6 +1,6 @@
 ﻿# sdSipCoreDemo
 
-按 `sdsipcore` 的调用顺序写的一份最简示例。Server 和 Client 都是先 `Create`，再 `Open`。Server 的 Open 带上配置里已有的准入，再发 `UPSERT_UAC` 追加另一台。Client 的 `Open` 只打开这一轮，只带通道1，接着发 `CLIENT_REGISTER` 才向上级注册，再用 `CLIENT_UPSERT_ROUTE` 追加通道2。下级 `regState` 为 2 后由示例发 `OPEN_STREAM`。点播的 RTP 在收包回调里按 `streamId` 进入这一路自己的队列，另一条线程轮流取包再 `SubmitMedia`。JSON 字段的必填和可省略写在 `sample/sipCoreSample.c` 每段常量上面。
+按 `sdsipcore` 的调用顺序写的一份最简示例。Server 和 Client 都是先 `Create`，再 `Open`。Server 的 Open 带上配置里已有的准入，再发 `UPSERT_UAC` 追加另一台。Client 的 `Open` 打开后发 REGISTER，并把 JSON 里的通道1 写入点播映射，再用 `CLIENT_UPSERT_ROUTE` 追加通道2。下级 `regState` 为 2 后由示例发 `OPEN_STREAM`。点播的 RTP 在收包回调里按 `streamId` 进入这一路自己的队列，另一条线程轮流取包再 `SubmitMedia`。JSON 字段的必填和可省略写在 `sample/sipCoreSample.c` 每段常量上面。
 
 公开头文件在 `include/`，Windows x64 Release 库在 `windows/`。业务代码只包含 `sdSipCore.h`。详细说明见 `docs/使用说明.md`，变更记录见 `docs/CHANGELOG.md`。
 
@@ -36,8 +36,7 @@ sdSipCoreCreate(&hServer, SIP_CORE_ROLE_SERVER, onServerEvent, onStream, ...)
 sdSipCoreOpen(hServer, Server Open JSON)          /* NULL、""、{} 都不行。配置有 uacs 就写在这里 */
 sdSipCoreSendCommand(hServer, SIPCORE_CMD_SERVER_UPSERT_UAC, 追加的准入 JSON)
 sdSipCoreCreate(&hClient, SIP_CORE_ROLE_CLIENT, onClientEvent, onStream, ...)
-sdSipCoreOpen(hClient, Client Open JSON)          /* 只打开，只带通道1，不发 REGISTER */
-sdSipCoreSendCommand(hClient, SIPCORE_CMD_CLIENT_REGISTER, NULL)
+sdSipCoreOpen(hClient, Client Open JSON)          /* 打开并发 REGISTER，routes 写入通道1 */
 sdSipCoreSendCommand(hClient, SIPCORE_CMD_CLIENT_UPSERT_ROUTE, 通道2 JSON)
 onServerEvent：
   SERVER_DEVICE 且 regState 为 2 时，发 SIPCORE_CMD_SERVER_OPEN_STREAM
@@ -47,7 +46,7 @@ sdSipCoreDestroy(&hServer)
 sdSipCoreDeinit()
 ```
 
-`Create` 成功只表示句柄已登记。Server 的 `Open` 成功只表示已经监听。Client 的 `Open` 成功只表示这一轮已打开，注册是否发出看随后的 `CLIENT_REGISTER`，是否注册成功看 `CLIENT_REGISTER_STATE`。回调里不能再 `Close` / `Destroy`。事件 JSON 只在本次回调内有效。
+`Create` 成功只表示句柄已登记。Server 的 `Open` 成功只表示已经监听。Client 的 `Open` 成功表示已经打开并且 REGISTER 已发出，是否注册成功看 `CLIENT_REGISTER_STATE`。回调里不能再 `Close` / `Destroy`。事件 JSON 只在本次回调内有效。
 
 目录由库按 `routes` 生成。本示例不查下级目录，不发 `PLAY_ACCEPT` 或 `OPEN_BRIDGE`。
 

@@ -15,7 +15,7 @@
  *
  *   Init
  *   Create Server → Open（已有 uacs 准入名单）→ UPSERT_UAC 追加 35080000001320000010
- *   Create Client → Open（通道1 点播映射）→ REGISTER → UPSERT_ROUTE 追加通道2
+ *   Create Client → Open（发 REGISTER，routes 写入通道1）→ UPSERT_ROUTE 追加通道2
  *   SERVER_DEVICE 且 DEMO_REG_REGISTERED → QUERY_CATALOG
  *   SERVER_CATALOG 里有手填的源通道 → OPEN_STREAM
  *   Ctrl+C → Destroy → Deinit
@@ -272,7 +272,7 @@ static const char *g_admissionJson =
     "  ]\n"
     "}";
 
-/* Client Open。只打开，不发 REGISTER。通道2 打开后追加。
+/* Client Open。打开成功后发 REGISTER。routes 在打开时写入。通道2 打开后用 UPSERT_ROUTE 追加。
  * {
  *   "deviceId": "13020000001180000011", // 必填。本级编码
  *   "name": "sdSipCoreDemo",            // 可省略。空则用 deviceId
@@ -294,7 +294,7 @@ static const char *g_admissionJson =
  *   "expires": 3600,                    // 可省略。默认 3600。1～604800 秒
  *   "heartbeat": 60,                    // 可省略。默认 60。1～86400 秒
  *   "heartbeatRetry": 3,                // 可省略。默认 3。1～30
- *   "routes": [                         // 可省略。点播映射。最多 63 条。没有通道则省略或 []
+ *   "routes": [                         // 可省略。点播映射，打开时写入。最多 63 条。没有通道则省略或 []
  *     {
  *       "channelId": "13020000001310000001", // 必填。上级通道
  *       "deviceId": "35080000001320000191",  // 必填。下级编码
@@ -480,7 +480,6 @@ static const char *commandName(ESipCoreCommand command) {
   if (command == SIPCORE_CMD_SERVER_UPSERT_UAC) return "SERVER_UPSERT_UAC";
   if (command == SIPCORE_CMD_SERVER_QUERY_CATALOG) return "SERVER_QUERY_CATALOG";
   if (command == SIPCORE_CMD_SERVER_OPEN_STREAM) return "SERVER_OPEN_STREAM";
-  if (command == SIPCORE_CMD_CLIENT_REGISTER) return "CLIENT_REGISTER";
   if (command == SIPCORE_CMD_CLIENT_UPSERT_ROUTE) return "CLIENT_UPSERT_ROUTE";
   return "UNKNOWN";
 }
@@ -693,16 +692,56 @@ static int onServerEvent(size_t userData, size_t id, const void *info, size_t in
   }
 }
 
-/* REGISTER_STATE.state：registering、registered、rejected、expired、idle。
- * LINK_STATE.state：online、offline。CATALOG_UPDATED 带 channelCount、code。
+/* CLIENT_REGISTER_STATE。Open 发出 REGISTER 之后到这里。JSON 只在本次回调内有效。
+ * {
+ *   "event": "CLIENT_REGISTER_STATE",
+ *   "state": "rejected",  // registering、registered、rejected、expired、idle
+ *   "code": 8602,         // 0 为成功。其余交给 sdSipCoreErrorText
+ *   "expiresIn": 0,       // registered 时为有效秒数
+ *   "algorithm": "",
+ *   "sipStatus": 403,     // 上级状态码。超时或没有应答时为 0
+ *   "reason": "Forbidden" // 上级原因短语。没有则为空串
+ * }
+ * registered 表示上连成功。rejected、expired 表示这次没连上或已经掉线。
+ * 库默认约 60 秒后再发 REGISTER。要立刻再注册，在失败分支调用
+ * sdSipCoreSendCommand(hClient, SIPCORE_CMD_CLIENT_REGISTER, NULL, NULL, 0)。
  */
+static int noteClientRegister(const char *pJson, size_t infoSize) {
+  char state[40];
+  char reason[128];
+  int code = 0;
+  int sipStatus = 0;
+  int expiresIn = 0;
+  if (!copyJsonString(pJson, infoSize, "state", state, (int)sizeof(state))) return 0;
+  jsonNumber(pJson, infoSize, "code", &code);
+  jsonNumber(pJson, infoSize, "sipStatus", &sipStatus);
+  jsonNumber(pJson, infoSize, "expiresIn", &expiresIn);
+  if (!copyJsonString(pJson, infoSize, "reason", reason, (int)sizeof(reason))) reason[0] = '\0';
+  if (strcmp(state, "registered") == 0) {
+    printf("[注册] 上连成功，有效 %d 秒\n", expiresIn);
+    fflush(stdout);
+    return 0;
+  }
+  if (strcmp(state, "rejected") == 0 || strcmp(state, "expired") == 0) {
+    printf("[注册] 上连失败 state=%s code=%d %s sip=%d %s\n", state, code, sdSipCoreErrorText(code), sipStatus, reason);
+    fflush(stdout);
+    return 0;
+  }
+  if (strcmp(state, "registering") == 0) {
+    printf("[注册] 正在向上级注册\n");
+    fflush(stdout);
+  }
+  return 0;
+}
+
+/* LINK_STATE.state：online、offline。CATALOG_UPDATED 带 channelCount、code。 */
 static int onClientEvent(size_t userData, size_t id, const void *info, size_t infoSize) {
   const char *pJson = (const char *)info;
   (void)userData;
   printEvent("Client", id, pJson, infoSize);
   switch (id) {
   case SIPCORE_EVENT_CLIENT_REGISTER_STATE:
-    return 0;
+    return noteClientRegister(pJson, infoSize);
   case SIPCORE_EVENT_CLIENT_LINK_STATE:
     return 0;
   case SIPCORE_EVENT_CLIENT_CATALOG_UPDATED:
@@ -781,7 +820,6 @@ static int openClient(struct SDemoApp *pApp) {
   }
   printf("[打开] Client Open 完成\n");
   fflush(stdout);
-  sendCommand(pApp->hClient, "Client", SIPCORE_CMD_CLIENT_REGISTER, NULL, NULL, 0);
   code = sendCommand(pApp->hClient, "Client", SIPCORE_CMD_CLIENT_UPSERT_ROUTE, g_upsertRouteJson, NULL, 0);
   return code == SD_SIP_CORE_OK;
 }

@@ -9,3 +9,9 @@
 - 提供 Windows、Linux、HI3511C 三平台调用示例，并附带对应的 Release 动态库
 - Server 与 Client 按公开接口打开；下级注册并核对目录后拉流，上级点播按 routes(点播映射) 转发
 - Windows 用 cl，Linux 用 gcc，HI3511C 用 arm-linux-musleabi-gcc
+
+### 变更
+
+- Client 的 Open 打开后发出 REGISTER，并把 routes 写入点播映射
+- 示例在 CLIENT_REGISTER_STATE 中打印上连成功或失败原因
+- 更新 Windows、Linux、HI3511C 的 Release 库

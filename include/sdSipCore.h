@@ -70,9 +70,11 @@ int32_t sdSipCoreCreate(HSIPCORE *handle, ESipCoreRole role, SipCoreEventCallbac
                         SipCoreStreamCallback onStream, size_t userData);
 
 /**
- * @brief 按角色解析 JSON 并启动传输。成功只表示本角色已启动。
+ * @brief 按角色解析 JSON 并启动传输。
  *
- * Client 的打开和注册走 SET_PLATFORM，不调用本函数。
+ * Server 成功只表示已经开始监听。
+ * Client 成功表示已经打开，并且 REGISTER 已发出。JSON 里的 routes 在打开时写入点播映射。
+ * 上级是否注册成功看 CLIENT_REGISTER_STATE。打开已完成但 REGISTER 没发出时，返回发送错误，句柄保持打开。
  *
  * @param[in] handle Create 得到的句柄。
  * @param[in] json UTF-8 JSON 对象，不可为 NULL。
