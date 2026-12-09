@@ -548,7 +548,7 @@ static void onRtp(size_t userData, size_t streamId, const struct SSipCoreMediaUn
  * 程序不从目录里挑视频或音频。
  * OPEN_STREAM 应答。新流：
  * {
- *   "streamId": 65537,               // 高 16 位代数从 1 起，低 16 位是槽位加 1。第一路 65537，第二路 65538。重试不换
+ *   "streamId": 65537,               // 拉流编号
  *   "state": "opening",              // 新流固定 opening。复用时是当前状态
  *   "refs": 1,                       // 新流为 1。复用时是当前引用
  *   "mediaIp": "192.168.10.170",     // 收流地址。没写 media.ip 时用 local.ip
