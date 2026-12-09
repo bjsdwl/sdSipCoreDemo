@@ -9,19 +9,18 @@
 ```
 sdSipCoreDemo/
 ├── README.md                      # 本文件
-├── CMakeLists.txt                 # 链接本目录自带的头文件和库
-├── build.bat                      # Windows 构建，默认 Release
-├── build.sh                       # Linux 构建
+├── build.bat                      # Windows：cl
+├── build.sh                       # Linux：gcc；HI3511C：arm-linux-musleabi-gcc
 ├── include/
 │   ├── sdSipCore.h                # 只包含这一个
 │   ├── sdSipCoreTypes.h
 │   └── sdSipCoreError.h
 ├── windows/
-│   ├── lib/sdsipcore.lib          # 导入库
+│   ├── lib/sdsipcore.lib          # 导入库，另有 sd_os.lib
 │   └── bin/                       # sdsipcore.dll 及依赖 dll
 ├── sample/
 │   ├── sipCoreSample.c            # 调用顺序，JSON 字段写在常量注释里
-│   └── CMakeLists.txt
+│   └── sd_os.h                    # 示例用到的系统调用声明
 └── docs/
     └── 使用说明.md                # 字段、错误码和调用
 ```
@@ -53,16 +52,7 @@ sdSipCoreDeinit()
 
 ## 示例
 
-Windows 先加载 Visual Studio 开发环境，再执行 `build.bat`（默认 Release，与 `windows/` 里的库一致）。本包附带 Windows x64 Release 库。Linux 需自行准备 `linux/lib` 里的 so，再执行 `sh build.sh`。
-
-脚本等价于：
-
-```text
-mkdir build
-cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-cmake --build . --config Release --target sipCoreSample
-```
+Windows 在 Visual Studio 命令行里执行 `build.bat`。Linux 执行 `./build.sh`，HI3511C 执行 `./build.sh hi3511c`。三条都是直接调用编译器，链接包内的 Release 库。
 
 Windows 生成 `windows\bin\sdSipCoreDemo.exe`，和 `sdsipcore.dll`、`sd_os.dll`、`sd_crypto.dll` 等放在同一目录。Linux 生成 `linux/bin/sdSipCoreDemo`，运行时到 `linux/lib` 找 so。程序不读配置文件，现场取值写在源码常量里。
 

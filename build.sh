@@ -1,34 +1,36 @@
 #!/bin/sh
-# 用法: ./build.sh [linux|hi3511c]
-# linux   本机 Release，默认。产物在 linux/bin。
-# hi3511c 使用旁边 sdSecureGateway 的交叉工具链。产物在 hi3511c/bin。
+# ./build.sh          本机：gcc
+# ./build.sh hi3511c  板子：arm-linux-musleabi-gcc
 set -eu
 cd "$(dirname "$0")"
-
 platform="${1:-linux}"
+
+run() {
+  printf '+'
+  printf ' %s' "$@"
+  printf '\n'
+  "$@"
+}
+
 case "$platform" in
   linux)
-    build_dir="build-linux"
+    run gcc -O2 -o linux/bin/sdSipCoreDemo sample/sipCoreSample.c -Iinclude \
+      -Llinux/lib -Wl,-rpath,'$ORIGIN/../lib' -lsdsipcore -lsd_os
+    echo "已生成 linux/bin/sdSipCoreDemo"
     ;;
   hi3511c)
-    build_dir="build-hi3511c"
-    toolchain="$(pwd)/../sdSecureGateway/commlibs/cmake/toolchains/hi3511c.cmake"
-    if [ ! -f "$toolchain" ]; then
-      echo "缺少 HI3511C 工具链: $toolchain" >&2
-      exit 1
+    if ! command -v arm-linux-musleabi-gcc >/dev/null 2>&1; then
+      PATH="/opt/crosstool/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin:${PATH}"
+      export PATH
     fi
+    run arm-linux-musleabi-gcc -O2 -mcpu=cortex-a7 -mfloat-abi=softfp -mfpu=neon-vfpv4 \
+      -o hi3511c/bin/sdSipCoreDemo sample/sipCoreSample.c -Iinclude \
+      -Lhi3511c/lib -Wl,-rpath,'$ORIGIN/../lib' -Wl,-rpath-link,hi3511c/lib \
+      -lsdsipcore -lsd_os
+    echo "已生成 hi3511c/bin/sdSipCoreDemo"
     ;;
   *)
     echo "用法: ./build.sh [linux|hi3511c]" >&2
     exit 1
     ;;
 esac
-
-mkdir -p "$build_dir"
-cd "$build_dir"
-if [ "$platform" = "hi3511c" ]; then
-  cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$toolchain"
-else
-  cmake .. -DCMAKE_BUILD_TYPE=Release
-fi
-cmake --build . --target sipCoreSample

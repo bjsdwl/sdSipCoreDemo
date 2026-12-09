@@ -805,7 +805,7 @@ static void printUsage(const char *pArgv0) {
           "  不加参数时 Server 和 Client 一起运行。\n"
           "  --server  只监听 10.168.1.210:5060。Open 带上一台，再追加 35080000001320000010\n"
           "  --client  只从 10.168.1.210:21234 向 10.168.1.210:15060 注册\n"
-          "JSON 取自现场 sdSecureGateway.cfg。Ctrl+C 结束。\n",
+          "JSON 写在本文件的常量里。Ctrl+C 结束。\n",
           pName);
 }
 
