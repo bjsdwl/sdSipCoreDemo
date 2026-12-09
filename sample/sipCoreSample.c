@@ -889,7 +889,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  sdInstallStopHandler(onStop);
+  osInstallStopHandler(onStop);
 
   if (enableServer) printf("Server 监听 10.168.1.210:5060。下级注册后按源通道拉流。\n");
   if (enableClient) printf("Client 本机 10.168.1.210:21234，向上级 10.168.1.210:15060 注册。\n");

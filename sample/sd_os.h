@@ -37,8 +37,8 @@ int32_t osThreadMutexDestroy(osPthreadMutex *mutex);
 int32_t osThreadMutexLock(osPthreadMutex *mutex);
 int32_t osThreadMutexUnlock(osPthreadMutex *mutex);
 void sdSleepMs(uint32_t msec);
-typedef void (*sdStopHandler)(void);
-int32_t sdInstallStopHandler(sdStopHandler handler);
+typedef void (*osStopHandler)(void);
+int32_t osInstallStopHandler(osStopHandler handler);
 int32_t osSetConsoleOutputUtf8(void);
 
 #endif
