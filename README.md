@@ -2,7 +2,7 @@
 
 按 `sdsipcore` 的调用顺序写的一份最简示例。Server 和 Client 都是先 `Create`，再 `Open`。Server 的 Open 带上配置里已有的准入，再发 `UPSERT_UAC` 追加另一台。Client 的 `Open` 只打开这一轮，只带通道1，接着发 `CLIENT_REGISTER` 才向上级注册，再用 `CLIENT_UPSERT_ROUTE` 追加通道2。下级 `regState` 为 2 后由示例发 `OPEN_STREAM`。点播的 RTP 在收包回调里按 `streamId` 进入这一路自己的队列，另一条线程轮流取包再 `SubmitMedia`。JSON 字段的必填和可省略写在 `sample/sipCoreSample.c` 每段常量上面。
 
-公开头文件在 `include/`，Windows x64 Release 库在 `windows/`。业务代码只包含 `sdSipCore.h`。详细说明见 `docs/使用说明.md`。
+公开头文件在 `include/`，Windows x64 Release 库在 `windows/`。业务代码只包含 `sdSipCore.h`。详细说明见 `docs/使用说明.md`，变更记录见 `docs/CHANGELOG.md`。
 
 ## 目录说明
 
@@ -22,7 +22,8 @@ sdSipCoreDemo/
 │   ├── sipCoreSample.c            # 调用顺序，JSON 字段写在常量注释里
 │   └── sd_os.h                    # 示例用到的系统调用声明
 └── docs/
-    └── 使用说明.md                # 字段、错误码和调用
+    ├── 使用说明.md                # 字段、错误码和调用
+    └── CHANGELOG.md               # 变更记录
 ```
 
 ## 调用顺序
