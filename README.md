@@ -1,8 +1,8 @@
 ﻿# sdSipCoreDemo
 
-按 `sdsipcore` 的调用顺序写的一份最简示例。Server 和 Client 都是先 `Create`，再 `Open`。Server 的 Open 带上配置里已有的准入，再发 `UPSERT_UAC` 追加另一台。Client 的 `Open` 打开后发 REGISTER，并把 JSON 里的通道1 写入点播映射，再用 `CLIENT_UPSERT_ROUTE` 追加通道2。下级 `regState` 为 2 后由示例发 `OPEN_STREAM`。点播的 RTP 在收包回调里按 `streamId` 进入这一路自己的队列，另一条线程轮流取包再 `SubmitMedia`。JSON 字段的必填和可省略写在 `sample/sipCoreSample.c` 每段常量上面。
+按 `sdsipcore` 的调用顺序写的一份最简示例。Server 和 Client 都是先 `Create`，再 `Open`。Server 的 Open 带上配置里已有的准入，再发 `UPSERT_UAC` 追加另一台。Client 的 `Open` 打开后发 REGISTER，并把 JSON 里的通道1 写入点播映射，再用 `CLIENT_UPSERT_ROUTE` 追加通道2。下级 `regState` 为 2 后先查目录，目录里有手填的源通道再发 `OPEN_STREAM`。点播的 RTP 在收包回调里按 `streamId` 进入这一路自己的队列，另一条线程轮流取包再 `SubmitMedia`。JSON 字段的必填和可省略写在 `sample/sipCoreSample.c` 每段常量上面。
 
-公开头文件在 `include/`，Windows x64 Release 库在 `windows/`。业务代码只包含 `sdSipCore.h`。详细说明见 `docs/使用说明.md`，变更记录见 `docs/CHANGELOG.md`。
+公开头文件在 `include/`。Windows、Linux、HI3511C 的 Release 库分别在 `windows/`、`linux/`、`hi3511c/`。业务代码只包含 `sdSipCore.h`。详细说明见 `docs/使用说明.md`，变更记录见 `docs/CHANGELOG.md`。
 
 ## 目录说明
 
@@ -17,7 +17,13 @@ sdSipCoreDemo/
 │   └── sdSipCoreError.h
 ├── windows/
 │   ├── lib/sdsipcore.lib          # 导入库，另有 sd_os.lib
-│   └── bin/                       # sdsipcore.dll 及依赖 dll
+│   └── bin/                       # sdSipCoreDemo.exe、sdsipcore.dll 及依赖 dll
+├── linux/
+│   ├── lib/                       # libsdsipcore.so、libsd_os.so 等
+│   └── bin/sdSipCoreDemo          # ./build.sh 生成
+├── hi3511c/
+│   ├── lib/                       # 板子用的 so，与 linux/lib 同名
+│   └── bin/sdSipCoreDemo          # ./build.sh hi3511c 生成
 ├── sample/
 │   ├── sipCoreSample.c            # 调用顺序，JSON 字段写在常量注释里
 │   └── sd_os.h                    # 示例用到的系统调用声明
@@ -39,7 +45,8 @@ sdSipCoreCreate(&hClient, SIP_CORE_ROLE_CLIENT, onClientEvent, onStream, ...)
 sdSipCoreOpen(hClient, Client Open JSON)          /* 打开并发 REGISTER，routes 写入通道1 */
 sdSipCoreSendCommand(hClient, SIPCORE_CMD_CLIENT_UPSERT_ROUTE, 通道2 JSON)
 onServerEvent：
-  SERVER_DEVICE 且 regState 为 2 时，发 SIPCORE_CMD_SERVER_OPEN_STREAM
+  SERVER_DEVICE 且 regState 为 2 时，发 SIPCORE_CMD_SERVER_QUERY_CATALOG
+  SERVER_CATALOG 里有手填的源通道时，发 SIPCORE_CMD_SERVER_OPEN_STREAM
 Ctrl+C
 sdSipCoreDestroy(&hClient)
 sdSipCoreDestroy(&hServer)
@@ -48,21 +55,26 @@ sdSipCoreDeinit()
 
 `Create` 成功只表示句柄已登记。Server 的 `Open` 成功只表示已经监听。Client 的 `Open` 成功表示已经打开并且 REGISTER 已发出，是否注册成功看 `CLIENT_REGISTER_STATE`。回调里不能再 `Close` / `Destroy`。事件 JSON 只在本次回调内有效。
 
-目录由库按 `routes` 生成。本示例不查下级目录，不发 `PLAY_ACCEPT` 或 `OPEN_BRIDGE`。
+目录由库按 `routes` 生成。下级注册后先查目录，目录里有手填的源通道才拉流。不发 `PLAY_ACCEPT` 或 `OPEN_BRIDGE`。
 
 ## 示例
 
 Windows 在 Visual Studio 命令行里执行 `build.bat`。Linux 执行 `./build.sh`，HI3511C 执行 `./build.sh hi3511c`。三条都是直接调用编译器，链接包内的 Release 库。
 
-Windows 生成 `windows\bin\sdSipCoreDemo.exe`，和 `sdsipcore.dll`、`sd_os.dll`、`sd_crypto.dll` 等放在同一目录。Linux 生成 `linux/bin/sdSipCoreDemo`，运行时到 `linux/lib` 找 so。程序不读配置文件，现场取值写在源码常量里。
+Windows 生成 `windows\bin\sdSipCoreDemo.exe`，和 `sdsipcore.dll`、`sd_os.dll`、`sd_crypto.dll` 等放在同一目录。Linux 生成 `linux/bin/sdSipCoreDemo`，运行时到 `linux/lib` 找 so。HI3511C 生成 `hi3511c/bin/sdSipCoreDemo`，运行时到 `hi3511c/lib` 找 so。程序不读配置文件，现场取值写在源码常量里。
 
 不加参数时 Server 和 Client 一起运行。`--server`、`--client` 只开对应一侧。
 
 ```text
 windows\bin\sdSipCoreDemo.exe
+windows\bin\sdSipCoreDemo.exe --server
+windows\bin\sdSipCoreDemo.exe --client
 linux/bin/sdSipCoreDemo
 linux/bin/sdSipCoreDemo --server
 linux/bin/sdSipCoreDemo --client
+hi3511c/bin/sdSipCoreDemo
+hi3511c/bin/sdSipCoreDemo --server
+hi3511c/bin/sdSipCoreDemo --client
 ```
 
 取值对应现场 `sdSecureGateway.cfg` 里启用的项：
