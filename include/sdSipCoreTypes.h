@@ -72,7 +72,7 @@ typedef enum {
   SIPCORE_CMD_CLIENT_REMOVE_ROUTE = 14,            /**< Client。{"routes":[...]} 点播映射，按 channelId 删除。 */
   SIPCORE_CMD_SERVER_SET_ADMISSION = 32,           /**< Server。运行中整份替换准入名单。 */
   SIPCORE_CMD_SERVER_QUERY_CATALOG = 33,           /**< Server。向一台下级要目录。 */
-  SIPCORE_CMD_SERVER_OPEN_STREAM = 34,             /**< Server。打开或复用一路下级流。 */
+  SIPCORE_CMD_SERVER_OPEN_STREAM = 34,             /**< Server。打开或复用一路下级流。channelId 省略时等于 deviceId。 */
   SIPCORE_CMD_SERVER_CLOSE_STREAM = 35,            /**< Server。释放一路流。 */
   SIPCORE_CMD_SERVER_OPEN_BRIDGE = 36,             /**< Server。为一路流打开透明桥出口。 */
   SIPCORE_CMD_SERVER_CLOSE_BRIDGE = 37,            /**< Server。关闭一条透明桥出口。 */

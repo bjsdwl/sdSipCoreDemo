@@ -262,7 +262,7 @@ static const char *g_serverOpenJson =
  *   ]
  * }
  */
-static const char *g_admissionJson =
+static const char *g_serverUpsertUacJson =
     "{\n"
     "  \"uacs\": [\n"
     "    {\n"
@@ -305,7 +305,7 @@ static const char *g_admissionJson =
  * }
  * 点播映射没写 manufacturer、model 时，报给上级的目录用本级 Open 的 SDWL、sdSipCoreDemo。这一路写了就用自己的。
  */
-static const char *g_platformJson =
+static const char *g_clientOpenJson =
     "{\n"
     "  \"deviceId\": \"13020000001180000011\",\n"
     "  \"name\": \"sdSipCoreDemo\",\n"
@@ -349,7 +349,7 @@ static const char *g_platformJson =
  *   ]
  * }
  */
-static const char *g_upsertRouteJson =
+static const char *g_clientUpsertRouteJson =
     "{\n"
     "  \"routes\": [\n"
     "    {\n"
@@ -533,16 +533,24 @@ static int32_t sendCommand(HSIPCORE handle, const char *pRole, ESipCoreCommand c
   return code;
 }
 
-/* 收包线程调用。unit->data 只在这次回调内有效，马上拷走。 */
-static void onRtp(size_t userData, size_t streamId, const struct SSipCoreMediaUnit *unit) {
+/* 收流回调。unit->data 只在这次回调内有效，马上拷走。
+ * 这次只有 RTP；以后还可能是 FRAME（如 SVAC3）。
+ */
+static void onStream(size_t userData, size_t streamId, const struct SSipCoreMediaUnit *unit) {
   (void)userData;
   enqueueRtp(streamId, unit);
 }
 
-/* QUERY_CATALOG。已注册才发。通道以下级目录为准。
+/* pJson 是 SIPCORE_EVENT_SERVER_DEVICE，只在本次回调内有效。
  * {
- *   "deviceId": "35080000001320000191" // 必填。下级编码
+ *   "event": "SERVER_DEVICE",
+ *   "deviceId": "35080000001320000191", // 下级编码。本函数用它对照 g_pulls
+ *   "regState": 2,                      // 0 空闲，1 正在注册，2 已注册，3 拒绝，4 超时离线
+ *   "expiresIn": 3600,                  // 注册有效秒数。本函数不读
+ *   "contactIp": "192.168.10.20",       // 下级 Contact 地址。本函数不读
+ *   "contactPort": 5060                 // 下级 Contact 端口。本函数不读
  * }
+ * regState 为 2 才发 QUERY_CATALOG，JSON 只有 deviceId。其它状态清掉这一路已记下的拉流。
  * SERVER_CATALOG.body 是下级上传的目录原文。只在 DeviceList 里有手填的源通道时才拉流。
  * 程序不从目录里挑视频或音频。
  * OPEN_STREAM 应答。新流：
@@ -553,7 +561,6 @@ static void onRtp(size_t userData, size_t streamId, const struct SSipCoreMediaUn
  *   "mediaIp": "192.168.10.170",     // 收流地址。没写 media.ip 时用 local.ip
  *   "mediaPort": 17000               // 实际绑到的端口。没写 media.port 时从 17000 起
  * }
- * SERVER_DEVICE.regState：DEMO_REG_IDLE、DEMO_REG_REGISTERING、DEMO_REG_REGISTERED、DEMO_REG_REJECTED、DEMO_REG_EXPIRED。
  * STREAM_STATE.state：opening、sip_answered、rtp_flowing、failed、closed。
  */
 static int queryRegisteredCatalog(struct SDemoApp *pApp, const char *pJson, size_t infoSize) {
@@ -580,7 +587,7 @@ static int queryRegisteredCatalog(struct SDemoApp *pApp, const char *pJson, size
       return 0;
     }
     if (pPull->opened || pPull->catalogSent) return 0;
-    /* 默认按与设备号相同的源通道直接拉流。现不使用，先查目录。
+    /* 默认按设备号直接拉流，channelId 省略时等于 deviceId。现不使用，先查目录。
     snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\",\n  \"channelId\": \"%s\"\n}", pPull->pDeviceId,
              pPull->pSourceChannelId);
     code = sendCommand(pApp->hServer, "Server", SIPCORE_CMD_SERVER_OPEN_STREAM, json, resp, (int32_t)sizeof(resp));
@@ -660,8 +667,11 @@ static int openCatalogStream(struct SDemoApp *pApp, const char *pJson, size_t in
       fflush(stdout);
       return 0;
     }
+    /* OPEN_STREAM。只写 deviceId 时 channelId 等于 deviceId。源通道与设备号不同时用下面这句。
     snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\",\n  \"channelId\": \"%s\"\n}", pPull->pDeviceId,
              pPull->pSourceChannelId);
+    */
+    snprintf(json, sizeof(json), "{\n  \"deviceId\": \"%s\"\n}", pPull->pDeviceId);
     code = sendCommand(pApp->hServer, "Server", SIPCORE_CMD_SERVER_OPEN_STREAM, json, resp, (int32_t)sizeof(resp));
     if (code == SD_SIP_CORE_OK && jsonUint64(resp, strlen(resp), "streamId", &streamId) && streamId != 0) {
       if (g_pullLockReady) osThreadMutexLock(&g_pullLock);
@@ -753,10 +763,17 @@ static int onClientEvent(size_t userData, size_t id, const void *info, size_t in
      *   "platformId": "platform0",           // Open 的 id
      *   "playId": 65537,                     // 算法同 streamId。第一路 65537，第二路 65538
      *   "channelId": "13020000001310000001", // 上级通道，对 pCatalogChannelId
-     *   "state": "accepted",                 // incoming、preparing、accepted、streaming、closed、failed
+     *   "state": "accepted",                 // 状态；见下方说明
      *   "code": 200,                         // accepted 为 200。失败可为 480。其余多为 0
      *   "reason": "",                        // 失败原因。空串也会写出
      * }
+     * state 的完整取值和含义：
+     *   incoming：收到播放请求，尚未开始处理。
+     *   preparing：正在准备播放资源或建立连接。
+     *   accepted：播放请求已被接受，通常 code 为 200；尚未表示媒体流已开始。
+     *   streaming：媒体流已开始传输。
+     *   closed：播放已正常关闭。
+     *   failed：播放失败。
      * accepted、streaming 记下 playId。closed、failed 清掉。
      */
     char state[40];
@@ -805,9 +822,9 @@ static int openClient(struct SDemoApp *pApp) {
     g_rtpQueue.hClient = pApp->hClient;
     osThreadMutexUnlock(&g_rtpQueue.lock);
   }
-  printf("[打开] Client Open\n%s\n", g_platformJson);
+  printf("[打开] Client Open\n%s\n", g_clientOpenJson);
   fflush(stdout);
-  code = sdSipCoreOpen(pApp->hClient, g_platformJson);
+  code = sdSipCoreOpen(pApp->hClient, g_clientOpenJson);
   if (code != SD_SIP_CORE_OK) {
     fprintf(stderr, "[打开] Client Open 失败 %d %s\n", code, sdSipCoreErrorText(code));
     if (g_rtpQueue.started) {
@@ -820,7 +837,7 @@ static int openClient(struct SDemoApp *pApp) {
   }
   printf("[打开] Client Open 完成\n");
   fflush(stdout);
-  code = sendCommand(pApp->hClient, "Client", SIPCORE_CMD_CLIENT_UPSERT_ROUTE, g_upsertRouteJson, NULL, 0);
+  code = sendCommand(pApp->hClient, "Client", SIPCORE_CMD_CLIENT_UPSERT_ROUTE, g_clientUpsertRouteJson, NULL, 0);
   return code == SD_SIP_CORE_OK;
 }
 
@@ -905,7 +922,7 @@ int main(int argc, char **argv) {
   inited = 1;
 
   if (enableServer) {
-    code = sdSipCoreCreate(&g_app.hServer, SIP_CORE_ROLE_SERVER, onServerEvent, onRtp, (size_t)(uintptr_t)&g_app);
+    code = sdSipCoreCreate(&g_app.hServer, SIP_CORE_ROLE_SERVER, onServerEvent, onStream, (size_t)(uintptr_t)&g_app);
     if (code != SD_SIP_CORE_OK) {
       fprintf(stderr, "创建下行服务失败 %d %s\n", code, sdSipCoreErrorText(code));
       shutdownCore(&g_app, inited);
@@ -918,7 +935,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     /* 动态追加 35080000001320000010，不替换 Open 里已有的设备。 */
-    code = sendCommand(g_app.hServer, "Server", SIPCORE_CMD_SERVER_UPSERT_UAC, g_admissionJson, NULL, 0);
+    code = sendCommand(g_app.hServer, "Server", SIPCORE_CMD_SERVER_UPSERT_UAC, g_serverUpsertUacJson, NULL, 0);
     if (code != SD_SIP_CORE_OK) {
       shutdownCore(&g_app, inited);
       return 1;
