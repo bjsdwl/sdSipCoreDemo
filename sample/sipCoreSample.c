@@ -2,6 +2,7 @@
 #include "sd_os.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* SERVER_DEVICE 的 regState。 */
@@ -20,7 +21,8 @@
  *   SERVER_CATALOG 里有手填的源通道 → OPEN_STREAM
  *   Ctrl+C → Destroy → Deinit
  *
- * 从库里得到流后不经修改，原样返回给库（RTP）。收包只入队，另一线程 SubmitMedia。
+ * 默认从库里得到流后不经修改，原样返回给库（RTP）。收包只入队，另一线程 SubmitMedia。
+ * --frame 时 Server Open 写 mediaKind=es，库交 FRAME。发送线程按 FRAME 交回，本路见到 I 帧之前丢掉 P 帧。
  */
 
 /* 一路。一个上级通道、一台下级、一个源通道。 */
@@ -32,24 +34,39 @@ struct SDemoPull {
   uint64_t    streamId;           /* 拉流编号。0 表示还没有 */
   uint64_t    playId;             /* 点播编号。0 表示还没有点播 */
   int         catalogSent;        /* 1 表示已向这台要目录。离线清掉 */
+  int         seenKey;            /* --frame 时这一路是否已经交过 I 帧。点播结束清 0 */
 };
 
 /* 两台下级，每台一路。 */
 static struct SDemoPull g_pulls[] = {
-    {"13020000001310000001", "35080000001320000191", "35080000001320000191", 0, 0, 0, 0},
-    {"13020000001310000002", "35080000001320000010", "35080000001320000010", 0, 0, 0, 0},
+    {"13020000001310000001", "35080000001320000191", "35080000001320000191", 0, 0, 0, 0, 0},
+    {"13020000001310000002", "35080000001320000010", "35080000001320000010", 0, 0, 0, 0, 0},
 };
 
 static osPthreadMutex g_pullLock;
 static int g_pullLockReady;
 
-/* 每路一条队列，下标与 g_pulls 相同。512 槽。满了只丢这一路。 */
-enum { demoRtpCap = 512, demoRtpBytes = 1600, demoPullCount = (int)(sizeof(g_pulls) / sizeof(g_pulls[0])) };
+/* 每路一条队列，下标与 g_pulls 相同。满了只丢这一路。 */
+enum {
+  demoRtpCap = 512,
+  demoRtpBytes = 1600,
+  demoFrameCap = 16,
+  demoFrameBytes = 2 * 1024 * 1024,
+  demoPullCount = (int)(sizeof(g_pulls) / sizeof(g_pulls[0]))
+};
 
 struct SDemoRtp {
   uint64_t playId;
   uint32_t length;
   uint8_t data[demoRtpBytes];
+};
+
+struct SDemoFrame {
+  uint64_t playId;
+  uint32_t length;
+  uint32_t flags;
+  ESipCoreCodec codec;
+  uint8_t *data;
 };
 
 struct SDemoRtpLane {
@@ -59,8 +76,16 @@ struct SDemoRtpLane {
   int count;
 };
 
+struct SDemoFrameLane {
+  struct SDemoFrame slots[demoFrameCap];
+  int readIndex;
+  int writeIndex;
+  int count;
+};
+
 struct SDemoRtpQueue {
   struct SDemoRtpLane lanes[demoPullCount];
+  struct SDemoFrameLane frameLanes[demoPullCount];
   int turn;
   int running;
   int started;
@@ -71,53 +96,88 @@ struct SDemoRtpQueue {
 };
 
 static struct SDemoRtpQueue g_rtpQueue;
+static int g_frameMode;
 
-static int rtpQueued(void) {
+static void freeFrameSlot(struct SDemoFrame *pSlot) {
+  if (pSlot == NULL) return;
+  free(pSlot->data);
+  pSlot->data = NULL;
+  pSlot->length = 0;
+}
+
+static int mediaQueued(void) {
   int index;
   int total = 0;
-  for (index = 0; index < demoPullCount; index++) total += g_rtpQueue.lanes[index].count;
+  for (index = 0; index < demoPullCount; index++) {
+    total += g_frameMode ? g_rtpQueue.frameLanes[index].count : g_rtpQueue.lanes[index].count;
+  }
   return total;
 }
 
 static void *sendRtpThread(void *arg) {
   (void)arg;
   for (;;) {
-    struct SDemoRtp packet;
     struct SSipCoreMediaUnit unit;
-    struct SDemoRtpLane *pLane = NULL;
     HSIPCORE hClient;
     int index;
     int lane;
     ssem_wait(&g_rtpQueue.ready);
     osThreadMutexLock(&g_rtpQueue.lock);
-    if (!g_rtpQueue.running && rtpQueued() == 0) {
+    if (!g_rtpQueue.running && mediaQueued() == 0) {
       osThreadMutexUnlock(&g_rtpQueue.lock);
       break;
     }
+    lane = -1;
     for (index = 0; index < demoPullCount; index++) {
-      lane = g_rtpQueue.turn;
+      int turn = g_rtpQueue.turn;
       g_rtpQueue.turn++;
       if (g_rtpQueue.turn >= demoPullCount) g_rtpQueue.turn = 0;
-      if (g_rtpQueue.lanes[lane].count == 0) continue;
-      pLane = &g_rtpQueue.lanes[lane];
+      if (g_frameMode) {
+        if (g_rtpQueue.frameLanes[turn].count == 0) continue;
+      } else if (g_rtpQueue.lanes[turn].count == 0) {
+        continue;
+      }
+      lane = turn;
       break;
     }
-    if (pLane == NULL) {
+    if (lane < 0) {
       osThreadMutexUnlock(&g_rtpQueue.lock);
       continue;
     }
-    packet = pLane->slots[pLane->readIndex];
-    pLane->readIndex++;
-    if (pLane->readIndex >= demoRtpCap) pLane->readIndex = 0;
-    pLane->count--;
     hClient = g_rtpQueue.hClient;
-    osThreadMutexUnlock(&g_rtpQueue.lock);
-    if (hClient == NULL || packet.length < 12) continue;
     memset(&unit, 0, sizeof(unit));
-    unit.unitType = SIPCORE_MEDIA_UNIT_RTP;
-    unit.data = packet.data;
-    unit.dataSize = packet.length;
-    sdSipCoreSubmitMedia(hClient, packet.playId, &unit);
+    if (g_frameMode) {
+      struct SDemoFrameLane *pLane = &g_rtpQueue.frameLanes[lane];
+      struct SDemoFrame packet = pLane->slots[pLane->readIndex];
+      pLane->slots[pLane->readIndex].data = NULL;
+      pLane->readIndex++;
+      if (pLane->readIndex >= demoFrameCap) pLane->readIndex = 0;
+      pLane->count--;
+      osThreadMutexUnlock(&g_rtpQueue.lock);
+      if (hClient != NULL && packet.data != NULL && packet.length > 0) {
+        unit.unitType = SIPCORE_MEDIA_UNIT_FRAME;
+        unit.codec = packet.codec;
+        unit.flags = packet.flags;
+        unit.data = packet.data;
+        unit.dataSize = packet.length;
+        sdSipCoreSubmitMedia(hClient, packet.playId, &unit);
+      }
+      freeFrameSlot(&packet);
+      continue;
+    }
+    {
+      struct SDemoRtpLane *pLane = &g_rtpQueue.lanes[lane];
+      struct SDemoRtp packet = pLane->slots[pLane->readIndex];
+      pLane->readIndex++;
+      if (pLane->readIndex >= demoRtpCap) pLane->readIndex = 0;
+      pLane->count--;
+      osThreadMutexUnlock(&g_rtpQueue.lock);
+      if (hClient == NULL || packet.length < 12) continue;
+      unit.unitType = SIPCORE_MEDIA_UNIT_RTP;
+      unit.data = packet.data;
+      unit.dataSize = packet.length;
+      sdSipCoreSubmitMedia(hClient, packet.playId, &unit);
+    }
   }
   return NULL;
 }
@@ -145,7 +205,12 @@ static void stopRtpQueue(void) {
   if (!g_rtpQueue.started) return;
   osThreadMutexLock(&g_rtpQueue.lock);
   g_rtpQueue.running = 0;
-  for (index = 0; index < demoPullCount; index++) g_rtpQueue.lanes[index].count = 0;
+  for (index = 0; index < demoPullCount; index++) {
+    int slot;
+    g_rtpQueue.lanes[index].count = 0;
+    for (slot = 0; slot < demoFrameCap; slot++) freeFrameSlot(&g_rtpQueue.frameLanes[index].slots[slot]);
+    g_rtpQueue.frameLanes[index].count = 0;
+  }
   g_rtpQueue.hClient = NULL;
   osThreadMutexUnlock(&g_rtpQueue.lock);
   ssem_post(&g_rtpQueue.ready);
@@ -155,24 +220,33 @@ static void stopRtpQueue(void) {
   osThreadMutexDestroy(&g_rtpQueue.lock);
 }
 
+/* 按 streamId 找到这一路，并取出当前 playId。点播还没绑上时 playId 为 0。 */
+static int findPullLane(size_t streamId, uint64_t *pPlayId, int *pSeenKey) {
+  int index;
+  if (pPlayId == NULL || !g_pullLockReady) return -1;
+  *pPlayId = 0;
+  if (pSeenKey != NULL) *pSeenKey = 0;
+  osThreadMutexLock(&g_pullLock);
+  for (index = 0; index < demoPullCount; index++) {
+    if (g_pulls[index].streamId != (uint64_t)streamId) continue;
+    *pPlayId = g_pulls[index].playId;
+    if (pSeenKey != NULL) *pSeenKey = g_pulls[index].seenKey;
+    osThreadMutexUnlock(&g_pullLock);
+    return index;
+  }
+  osThreadMutexUnlock(&g_pullLock);
+  return -1;
+}
+
 /* 按 streamId 拷进对应队列。这一路满了就丢。 */
 static void enqueueRtp(size_t streamId, const struct SSipCoreMediaUnit *unit) {
   struct SDemoRtpLane *pLane;
   struct SDemoRtp *pSlot;
   uint64_t playId = 0;
-  int index;
-  int lane = -1;
+  int lane;
   if (unit == NULL || unit->data == NULL || !g_rtpQueue.started) return;
   if (unit->unitType != SIPCORE_MEDIA_UNIT_RTP || unit->dataSize < 12 || unit->dataSize > demoRtpBytes) return;
-  if (!g_pullLockReady) return;
-  osThreadMutexLock(&g_pullLock);
-  for (index = 0; index < demoPullCount; index++) {
-    if (g_pulls[index].streamId != (uint64_t)streamId) continue;
-    playId = g_pulls[index].playId;
-    lane = index;
-    break;
-  }
-  osThreadMutexUnlock(&g_pullLock);
+  lane = findPullLane(streamId, &playId, NULL);
   if (playId == 0 || lane < 0) return;
   osThreadMutexLock(&g_rtpQueue.lock);
   pLane = &g_rtpQueue.lanes[lane];
@@ -188,6 +262,54 @@ static void enqueueRtp(size_t streamId, const struct SSipCoreMediaUnit *unit) {
   if (pLane->writeIndex >= demoRtpCap) pLane->writeIndex = 0;
   pLane->count++;
   osThreadMutexUnlock(&g_rtpQueue.lock);
+  ssem_post(&g_rtpQueue.ready);
+}
+
+/* --frame：拷 FRAME。点播未绑定，或本路还没见到 I 帧时丢掉 P 帧。 */
+static void enqueueFrame(size_t streamId, const struct SSipCoreMediaUnit *unit) {
+  struct SDemoFrameLane *pLane;
+  struct SDemoFrame *pSlot;
+  uint64_t playId = 0;
+  uint8_t *pCopy;
+  int seenKey = 0;
+  int lane;
+  int keyFrame;
+  if (unit == NULL || unit->data == NULL || !g_rtpQueue.started) return;
+  if (unit->unitType != SIPCORE_MEDIA_UNIT_FRAME || unit->dataSize == 0 || unit->dataSize > demoFrameBytes) return;
+  if (unit->codec != SIPCORE_CODEC_H264 && unit->codec != SIPCORE_CODEC_H265 &&
+      unit->codec != SIPCORE_CODEC_SVAC2 && unit->codec != SIPCORE_CODEC_SVAC3) {
+    return;
+  }
+  lane = findPullLane(streamId, &playId, &seenKey);
+  if (playId == 0 || lane < 0) return;
+  keyFrame = (unit->flags & SIPCORE_MEDIA_FLAG_KEYFRAME) != 0;
+  if (!seenKey && !keyFrame) return;
+  pCopy = (uint8_t *)malloc(unit->dataSize);
+  if (pCopy == NULL) return;
+  memcpy(pCopy, unit->data, unit->dataSize);
+  osThreadMutexLock(&g_rtpQueue.lock);
+  pLane = &g_rtpQueue.frameLanes[lane];
+  if (!g_rtpQueue.running || pLane->count >= demoFrameCap) {
+    osThreadMutexUnlock(&g_rtpQueue.lock);
+    free(pCopy);
+    return;
+  }
+  pSlot = &pLane->slots[pLane->writeIndex];
+  freeFrameSlot(pSlot);
+  pSlot->playId = playId;
+  pSlot->length = unit->dataSize;
+  pSlot->flags = unit->flags;
+  pSlot->codec = unit->codec;
+  pSlot->data = pCopy;
+  pLane->writeIndex++;
+  if (pLane->writeIndex >= demoFrameCap) pLane->writeIndex = 0;
+  pLane->count++;
+  osThreadMutexUnlock(&g_rtpQueue.lock);
+  if (keyFrame && g_pullLockReady) {
+    osThreadMutexLock(&g_pullLock);
+    if (g_pulls[lane].streamId == (uint64_t)streamId) g_pulls[lane].seenKey = 1;
+    osThreadMutexUnlock(&g_pullLock);
+  }
   ssem_post(&g_rtpQueue.ready);
 }
 
@@ -212,7 +334,7 @@ static const char *g_initJson =
  *   "serverId": "35080000002000000001", // 必填。本级编码
  *   "realm": "3508000000",              // 必填。Digest 域
  *   "local": {                          // 必填
- *     "ip": "192.168.10.170",           // 必填。监听地址
+ *     "ip": "192.168.10.35",            // 必填。监听地址
  *     "port": 5060                      // 必填。1～65535
  *   },
  *   "transport": "udp",                 // 库不读，固定 UDP
@@ -235,7 +357,7 @@ static const char *g_serverOpenJson =
     "  \"serverId\": \"35080000002000000001\",\n"
     "  \"realm\": \"3508000000\",\n"
     "  \"local\": {\n"
-    "    \"ip\": \"192.168.10.170\",\n"
+    "    \"ip\": \"192.168.10.35\",\n"
     "    \"port\": 5060\n"
     "  },\n"
     "  \"transport\": \"udp\",\n"
@@ -244,6 +366,30 @@ static const char *g_serverOpenJson =
     "  \"heartbeatRetry\": 3,\n"
     "  \"authenticate\": true,\n"
     "  \"password\": \"12345678a\",\n"
+    "  \"uacs\": [\n"
+    "    {\n"
+    "      \"deviceId\": \"35080000001320000191\",\n"
+    "      \"enable\": true\n"
+    "    }\n"
+    "  ]\n"
+    "}";
+
+/* --frame 时 Server Open。其余字段与 g_serverOpenJson 相同，只多 mediaKind=es。 */
+static const char *g_serverOpenEsJson =
+    "{\n"
+    "  \"serverId\": \"35080000002000000001\",\n"
+    "  \"realm\": \"3508000000\",\n"
+    "  \"local\": {\n"
+    "    \"ip\": \"192.168.10.35\",\n"
+    "    \"port\": 5060\n"
+    "  },\n"
+    "  \"transport\": \"udp\",\n"
+    "  \"expires\": 3600,\n"
+    "  \"heartbeat\": 60,\n"
+    "  \"heartbeatRetry\": 3,\n"
+    "  \"authenticate\": true,\n"
+    "  \"password\": \"12345678a\",\n"
+    "  \"mediaKind\": \"es\",\n"
     "  \"uacs\": [\n"
     "    {\n"
     "      \"deviceId\": \"35080000001320000191\",\n"
@@ -283,11 +429,11 @@ static const char *g_serverUpsertUacJson =
  *   "id": "platform0",                  // 必填。事件里的 platformId
  *   "platform": {                       // 必填
  *     "id": "13020000002000000101",     // 必填。上级编码
- *     "ip": "192.168.4.40",             // 必填。空则拒绝
+ *     "ip": "192.168.14.40",            // 必填。空则拒绝
  *     "port": 5060                      // 可省略。默认 5060。1～65535
  *   },
  *   "local": {                          // 可写可不写，由调用方决定。省略时系统只按路由选一次，多网卡、同网卡多地址或默认路由不在上级网段时可能选错，端口是临时的，之后不再重选
- *     "ip": "192.168.4.170",            // 写出则绑定，报文也用它
+ *     "ip": "192.168.14.35",            // 写出则绑定，报文也用它
  *     "port": 21234                     // 写了 ip 则必填。0～65535，0 为系统分配
  *   },
  *   "realm": "1302000000",              // 可省略。默认 platform.id 前 10 位
@@ -316,11 +462,11 @@ static const char *g_clientOpenJson =
     "  \"id\": \"platform0\",\n"
     "  \"platform\": {\n"
     "    \"id\": \"13020000002000000101\",\n"
-    "    \"ip\": \"192.168.4.40\",\n"
+    "    \"ip\": \"192.168.14.40\",\n"
     "    \"port\": 5060\n"
     "  },\n"
     "  \"local\": {\n"
-    "    \"ip\": \"192.168.4.170\",\n"
+    "    \"ip\": \"192.168.14.35\",\n"
     "    \"port\": 21234\n"
     "  },\n"
     "  \"realm\": \"1302000000\",\n"
@@ -534,11 +680,12 @@ static int32_t sendCommand(HSIPCORE handle, const char *pRole, ESipCoreCommand c
 }
 
 /* 收流回调。unit->data 只在这次回调内有效，马上拷走。
- * 这次只有 RTP；以后还可能是 FRAME（如 SVAC3）。
+ * 默认交 RTP，原样 SubmitMedia。--frame 时库交 FRAME，再按 FRAME 交回。
  */
 static void onStream(size_t userData, size_t streamId, const struct SSipCoreMediaUnit *unit) {
   (void)userData;
-  enqueueRtp(streamId, unit);
+  if (g_frameMode) enqueueFrame(streamId, unit);
+  else enqueueRtp(streamId, unit);
 }
 
 /* pJson 是 SIPCORE_EVENT_SERVER_DEVICE，只在本次回调内有效。
@@ -558,7 +705,7 @@ static void onStream(size_t userData, size_t streamId, const struct SSipCoreMedi
  *   "streamId": 65537,               // 拉流编号
  *   "state": "opening",              // 新流固定 opening。复用时是当前状态
  *   "refs": 1,                       // 新流为 1。复用时是当前引用
- *   "mediaIp": "192.168.10.170",     // 收流地址。没写 media.ip 时用 local.ip
+ *   "mediaIp": "192.168.10.35",      // 收流地址。没写 media.ip 时用 local.ip
  *   "mediaPort": 17000               // 实际绑到的端口。没写 media.port 时从 17000 起
  * }
  * STREAM_STATE.state：opening、sip_answered、rtp_flowing、failed、closed。
@@ -583,6 +730,7 @@ static int queryRegisteredCatalog(struct SDemoApp *pApp, const char *pJson, size
       pPull->streamId = 0;
       pPull->playId = 0;
       pPull->catalogSent = 0;
+      pPull->seenKey = 0;
       if (g_pullLockReady) osThreadMutexUnlock(&g_pullLock);
       return 0;
     }
@@ -794,11 +942,13 @@ static int onClientEvent(size_t userData, size_t id, const void *info, size_t in
       struct SDemoPull *pPull = &g_pulls[index];
       if (bind) {
         if (strcmp(channelId, pPull->pCatalogChannelId) != 0) continue;
+        if (pPull->playId != playId) pPull->seenKey = 0;
         pPull->playId = playId;
         break;
       }
       if (pPull->playId == playId) {
         pPull->playId = 0;
+        pPull->seenKey = 0;
         break;
       }
     }
@@ -856,10 +1006,11 @@ static void printUsage(const char *pArgv0) {
   const char *pName = "sdSipCoreDemo";
   if (pArgv0 != NULL && pArgv0[0] != '\0') pName = pArgv0;
   fprintf(stderr,
-          "用法: %s [--server] [--client]\n"
+          "用法: %s [--server] [--client] [--frame]\n"
           "  不加参数时 Server 和 Client 一起运行。\n"
-          "  --server  只监听 10.168.1.210:5060。Open 带上一台，再追加 35080000001320000010\n"
-          "  --client  只从 10.168.1.210:21234 向 10.168.1.210:15060 注册\n"
+          "  --server  只监听 192.168.10.35:5060。Open 带上一台，再追加 35080000001320000010\n"
+          "  --client  只从 192.168.14.35:21234 向 192.168.14.40:5060 注册\n"
+          "  --frame   Server 收 FRAME，点播后按 FRAME 交回。需要 Server 和 Client\n"
           "JSON 写在本文件的常量里。Ctrl+C 结束。\n",
           pName);
 }
@@ -880,6 +1031,8 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "--client") == 0) {
       enableClient = 1;
       sawRole = 1;
+    } else if (strcmp(argv[i], "--frame") == 0) {
+      g_frameMode = 1;
     } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
       printUsage(argv[0]);
       return 0;
@@ -892,6 +1045,11 @@ int main(int argc, char **argv) {
   if (!sawRole) {
     enableServer = 1;
     enableClient = 1;
+  }
+  if (g_frameMode && (!enableClient || !enableServer)) {
+    fprintf(stderr, "--frame 需要 Server 和 Client。\n");
+    printUsage(argv[0]);
+    return 1;
   }
 
   memset(&g_app, 0, sizeof(g_app));
@@ -908,8 +1066,11 @@ int main(int argc, char **argv) {
 
   osInstallStopHandler(onStop);
 
-  if (enableServer) printf("Server 监听 10.168.1.210:5060。下级注册后按源通道拉流。\n");
-  if (enableClient) printf("Client 本机 10.168.1.210:21234，向上级 10.168.1.210:15060 注册。\n");
+  if (enableServer) printf("Server 监听 192.168.10.35:5060。下级注册后按源通道拉流。\n");
+  if (enableClient) printf("Client 本机 192.168.14.35:21234，向上级 192.168.14.40:5060 注册。\n");
+  if (g_frameMode) {
+    printf("FRAME 模式：库交下级 H264/H265/SVAC2/SVAC3 ES，点播后按 FRAME 交回。见到 I 帧之前不送 P 帧。\n");
+  }
   printf("Ctrl+C 结束。\n");
   fflush(stdout);
 
@@ -928,7 +1089,7 @@ int main(int argc, char **argv) {
       shutdownCore(&g_app, inited);
       return 1;
     }
-    code = sdSipCoreOpen(g_app.hServer, g_serverOpenJson);
+    code = sdSipCoreOpen(g_app.hServer, g_frameMode ? g_serverOpenEsJson : g_serverOpenJson);
     if (code != SD_SIP_CORE_OK) {
       fprintf(stderr, "监听失败 %d %s\n", code, sdSipCoreErrorText(code));
       shutdownCore(&g_app, inited);
