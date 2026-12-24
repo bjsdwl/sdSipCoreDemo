@@ -1,4 +1,4 @@
-﻿# sdsipcore 最简调用说明
+# sdsipcore 最简调用说明
 
 本目录是调用 `sdsipcore` 公开接口的示例，不是库源码。公开头文件在 `include/`。Windows、Linux、HI3511C 的 Release 库分别在 `windows/`、`linux/`、`hi3511c/`。业务代码只包含 `include/sdSipCore.h`。字段以该头文件、`sdSipCoreTypes.h`、`sdSipCoreError.h` 为准。常量上面的注释与下面各表一致。
 
@@ -22,7 +22,7 @@ sdSipCoreDemo/
 ├── hi3511c/bin/sdSipCoreDemo
 ├── sample/sipCoreSample.c
 ├── sample/sd_os.h
-├── docs/使用说明.md
+├── docs/README.md
 └── docs/CHANGELOG.md
 ```
 
@@ -34,7 +34,7 @@ sdSipCoreDemo/
 | Linux 库 | `linux/lib/` | `libsdsipcore.so`、`libsd_os.so` 等。示例为 `linux/bin/sdSipCoreDemo` |
 | HI3511C 库 | `hi3511c/lib/` | so 与 `linux/lib` 同名。示例为 `hi3511c/bin/sdSipCoreDemo` |
 
-运行时 dll：`sdsipcore`、`sd_os`、`sd_crypto`、`sd_osip`、`sd_siptrans`、`sd_util`、`sd_base`、`pthreadVC3`。都在 `windows/bin/`。Linux 的 so 在 `linux/lib/`，HI3511C 的 so 在 `hi3511c/lib/`。库不读配置文件，日志字段直接写在 JSON 里。
+运行时 dll：`sdsipcore`、`sd_mux`、`sd_demux`、`sd_rtp`、`sd_os`、`sd_crypto`、`sd_osip`、`sd_siptrans`、`sd_util`、`sd_base`、`pthreadVC3`。都在 `windows/bin/`。Linux 的 so 在 `linux/lib/`，HI3511C 的 so 在 `hi3511c/lib/`。库不读配置文件，日志字段直接写在 JSON 里。
 
 ---
 
@@ -86,7 +86,7 @@ typedef enum {
 | `sdSipCoreOpen` / `sdSipCoreClose` | 打开 / 结束这一轮。配置只在 Open 的 JSON 里。Server 和 Client 都调用 Open |
 | `sdSipCoreSendCommand` | 发命令。命令号和 JSON 见 `ESipCoreCommand` |
 | `sdSipCoreGetInfo` | 读快照。本示例不调用。状态变化以事件为准 |
-| `sdSipCoreSubmitMedia` | 向一路 gateway 点播提交媒体。`unitType` 须为 `SIPCORE_MEDIA_UNIT_RTP`。媒体单元见第 5 节 |
+| `sdSipCoreSubmitMedia` | 向一路 gateway 点播提交媒体。`unitType` 为 `SIPCORE_MEDIA_UNIT_RTP` 或 `SIPCORE_MEDIA_UNIT_FRAME`。媒体单元见第 5 节 |
 | `sdSipCoreErrorText` | 错误码说明。返回的字符串不要释放 |
 
 `sdSipCoreInit` 的 `envJson` 可以为 NULL 或空白，下层按 `{}` 处理。第一次返回 `SD_SIP_CORE_OK` 之后，再调用返回 `SIPCORE_ERR_ALREADY_INITED`，环境 JSON 仍是第一次那份。`Deinit` 前必须已经 `Destroy` 全部句柄。成功退出之后可以再 `Init`。
@@ -151,18 +151,21 @@ typedef enum {
 
 程序不读配置文件。打开和命令都把 `sample/sipCoreSample.c` 里的常量交给库。字符串本身不含注释。要改地址或口令，改这些常量后重新编译。
 
-不加参数时 Server 和 Client 一起运行。`--server`、`--client` 只开对应一侧。
+不加参数时 Server 和 Client 一起运行，收流回调交 RTP，demo 按 RTP 透传。`--server`、`--client` 只开对应一侧。`--frame` 时 Server Open 写 `mediaKind=es`，库交 H264、H265、SVAC2、SVAC3 FRAME，demo 再按 FRAME 交回。本路见到 I 帧之前不送 P 帧。`--frame` 需要 Server 和 Client。
 
 ```text
 windows\bin\sdSipCoreDemo.exe
 windows\bin\sdSipCoreDemo.exe --server
 windows\bin\sdSipCoreDemo.exe --client
+windows\bin\sdSipCoreDemo.exe --frame
 linux/bin/sdSipCoreDemo
 linux/bin/sdSipCoreDemo --server
 linux/bin/sdSipCoreDemo --client
+linux/bin/sdSipCoreDemo --frame
 hi3511c/bin/sdSipCoreDemo
 hi3511c/bin/sdSipCoreDemo --server
 hi3511c/bin/sdSipCoreDemo --client
+hi3511c/bin/sdSipCoreDemo --frame
 ```
 
 ### 4.1 Init
@@ -203,6 +206,7 @@ int32_t sdSipCoreOpen(HSIPCORE handle, const char *json);
 | `authenticate` | 否 | 默认 false。白名单内不发 401。true 时未带 `Authorization` 回 401 |
 | `password` | 否 | 默认 `sdwl@2018`。库取走，不进事件。设备没写口令时用它 |
 | `sipIp` | 否 | 信令通告地址。现场为空，示例不写 |
+| `mediaKind` | 否 | 省略或 `rtp` 时收流回调交完整 RTP。`--frame` 写 `es`，库交 FRAME。`ps` 打开失败 |
 | `uacs` | 否 | 配置里有下级才写。没有这个字段时名单为空。最多 64 条，`deviceId` 不可重复 |
 | `uacs[].deviceId` | 写了 `uacs` 则必填 | 下级编码 |
 | `uacs[].enable` | 写了 `uacs` 则必填 | false 不准入 |
@@ -327,7 +331,7 @@ typedef enum {
 | `SIPCORE_EVENT_CLIENT_REGISTER_STATE` | Client | 上级有了结果或超时才进入。`registered` 打印上连成功和有效秒数。`rejected`、`expired` 打印 `code`、`sipStatus`、`reason` |
 | `SIPCORE_EVENT_CLIENT_LINK_STATE` | Client | 只打印。`state` 为 online 或 offline |
 | `SIPCORE_EVENT_CLIENT_CATALOG_UPDATED` | Client | 只打印 |
-| `SIPCORE_EVENT_PLAY_STATE` | Client | `accepted` 或 `streaming` 时，按上级 `channelId` 把 `playId` 绑到对应下级流。`closed`、`failed` 只解开这一路。收包回调按 `streamId` 进入这一路自己的队列，发送线程轮流取包再 `SubmitMedia` |
+| `SIPCORE_EVENT_PLAY_STATE` | Client | `accepted` 或 `streaming` 时，按上级 `channelId` 把 `playId` 绑到对应下级流。`closed`、`failed` 只解开这一路。默认收包回调按 `streamId` 进入这一路自己的队列，发送线程轮流取包再按 RTP `SubmitMedia`。`--frame` 时收 FRAME，见到 I 帧后再按 FRAME 交回 |
 
 命令号在 `include/sdSipCoreTypes.h`。Client 为 1～31，Server 为 32～63。发给错误角色返回 `SIPCORE_ERR_WRONG_STATE`。保留项返回 `SIPCORE_ERR_NOT_SUPPORTED`。
 
@@ -369,33 +373,41 @@ typedef enum {
 
 Client 的 REGISTER 由 Open 发出，本示例不再单独发 `CLIENT_REGISTER`。不演示 `SET_ADMISSION`、`OPEN_BRIDGE`、`PLAY_ACCEPT`、`SET_ROUTES`、`REMOVE_ROUTE`、`CLOSE_STREAM` 和 `sdSipCoreGetInfo`。
 
-收流回调和媒体单元在 `include/sdSipCoreTypes.h`。`data` 只在本次回调或本次 `sdSipCoreSubmitMedia` 调用内有效。这次收流和提交只用 `SIPCORE_MEDIA_UNIT_RTP`。
+收流回调和媒体单元在 `include/sdSipCoreTypes.h`。`data` 只在本次回调或本次 `sdSipCoreSubmitMedia` 调用内有效。默认收流回调交 RTP，提交也用 RTP。`--frame` 时收流回调交 FRAME，提交也用 `SIPCORE_MEDIA_UNIT_FRAME`。
 
 ```c
 typedef void (*SipCoreStreamCallback)(size_t userData, size_t streamId, const struct SSipCoreMediaUnit *unit);
 
-#define SIPCORE_MEDIA_FLAG_KEYFRAME 0x1u /**< 关键帧。可与 GOP_END 按位组合。这次不用，RTP 单元为 0。 */
-#define SIPCORE_MEDIA_FLAG_GOP_END 0x2u  /**< 一个 GOP 的结束。可与 KEYFRAME 按位组合。这次不用，RTP 单元为 0。 */
+#define SIPCORE_MEDIA_FLAG_KEYFRAME 0x1u /**< 关键帧。可与 GOP_END 按位组合。FRAME 提交时映射到 mux 关键帧。RTP 单元为 0。 */
+#define SIPCORE_MEDIA_FLAG_GOP_END 0x2u  /**< 一个 GOP 的结束。可与 KEYFRAME 按位组合。这次只接收，不参与打包。RTP 单元为 0。 */
 
 typedef enum {
-  SIPCORE_MEDIA_UNIT_FRAME = 1, /* 一帧码流。交回 SVAC3 时用，这次不用 */
-  SIPCORE_MEDIA_UNIT_RTP = 2    /* 完整 RTP。这次收流和提交只用这一种 */
+  SIPCORE_MEDIA_UNIT_FRAME = 1, /* 一帧 ES。mediaKind=es 时收流回调交出；SubmitMedia 时由库打包成 PS/RTP */
+  SIPCORE_MEDIA_UNIT_RTP = 2    /* 完整 RTP。收流回调默认交出这一种 */
 } ESipCoreMediaUnitType;
 
 typedef enum {
-  SIPCORE_CODEC_SVAC3 = 1, /* 交回时用，这次不用 */
-  SIPCORE_CODEC_AAC = 2,   /* 这次不用 */
-  SIPCORE_CODEC_G711A = 3  /* 这次不用 */
+  SIPCORE_CODEC_NONE = 0,  /* RTP 单元使用 */
+  SIPCORE_CODEC_SVAC2 = 1,
+  SIPCORE_CODEC_SVAC3 = 2,
+  SIPCORE_CODEC_H264 = 3,
+  SIPCORE_CODEC_H265 = 4,
+  SIPCORE_CODEC_AAC = 5,
+  SIPCORE_CODEC_G711A = 6
 } ESipCoreCodec;
 
 struct SSipCoreMediaUnit {
-  ESipCoreMediaUnitType unitType; /**< 这次为 SIPCORE_MEDIA_UNIT_RTP */
-  ESipCoreCodec codec;            /**< 这次不用，RTP 为 0 */
-  uint32_t flags;                 /**< KEYFRAME、GOP_END。这次不用，RTP 为 0 */
+  ESipCoreMediaUnitType unitType; /**< RTP 或 FRAME */
+  ESipCoreCodec codec;            /**< RTP 为 NONE；FRAME 为数据实际编码 */
+  uint32_t flags;                 /**< FRAME 可用 KEYFRAME、GOP_END。收流回调在 I 帧上带 KEYFRAME。RTP 为 0 */
   const uint8_t *data;            /**< 媒体字节 */
   uint32_t dataSize;              /**< data 的字节数 */
 };
 ```
+
+RTP 单元已经包含 RTP 头，不需要额外指定编码，`codec` 固定为 `SIPCORE_CODEC_NONE`。
+FRAME 单元提交带起始码的一帧 ES。`codec` 须为 `SIPCORE_CODEC_H264`、`SIPCORE_CODEC_H265`、`SIPCORE_CODEC_SVAC2` 或 `SIPCORE_CODEC_SVAC3`。时间戳由库按该路时钟生成。同一路后续 FRAME 的编码必须与首次相同。AAC、G711A 的 FRAME 返回 `SIPCORE_ERR_NOT_SUPPORTED`。
+`--frame` 时库从下级 PS 里解出 H264、H265、SVAC2 或 SVAC3，I 帧带 `SIPCORE_MEDIA_FLAG_KEYFRAME`。SVAC2 的 PSM `stream_type` 为 `0x80`，SVAC3 为 `0x70`。demo 原样把 `codec` 和 `flags` 交回。本路还没见到 I 帧时丢掉 P 帧。`GOP_END` 现在不用填。以后转码时，网关把收到的 H.26x FRAME 送给编码器，再把 SVAC FRAME 交回。
 
 提交函数在 `include/sdSipCore.h`：
 
