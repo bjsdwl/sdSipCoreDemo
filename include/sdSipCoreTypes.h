@@ -114,36 +114,47 @@ typedef enum {
 typedef int (*SipCoreEventCallback)(size_t userData, size_t id, const void *info, size_t infoSize);
 
 #define SIPCORE_MEDIA_FLAG_KEYFRAME 0x1u
-/** 关键帧。可与 GOP_END 按位组合。这次不用，RTP 单元为 0。 */
-/** 一个 GOP 的结束。可与 KEYFRAME 按位组合。这次不用，RTP 单元为 0。 */
+/** 关键帧。可与 GOP_END 按位组合。FRAME 提交时映射到 mux 关键帧。RTP 单元为 0。 */
+/** 一个 GOP 的结束。可与 KEYFRAME 按位组合。这次只接收，不参与打包。RTP 单元为 0。 */
 #define SIPCORE_MEDIA_FLAG_GOP_END 0x2u
 
 /**
  * 媒体单元种类。
  *
- * 本库把下级 RTP 交给网关。网关 demux、转码后把 SVAC3 交回。
- * 本库对 SVAC3 加密并打成 RTP，有上级点播这一路时发给该点播。
- * 这次收流和 SubmitMedia 仍只跑 RTP。
+ * Server Open 省略 mediaKind 或写 rtp 时，收流回调交完整 RTP。
+ * 写成 es 时，库把下级 PS over RTP 解成明文 ES，收流回调交 FRAME，并带上 codec 和 KEYFRAME。
+ * FRAME 可以是 H264、H265、SVAC2 或 SVAC3。本轮不交音频帧。ps 仍拒绝。
+ * SubmitMedia 接受 RTP 或 FRAME。FRAME 由库打成 PS/RTP 后发给上级。
  */
 typedef enum {
-  SIPCORE_MEDIA_UNIT_FRAME = 1, /* 一帧码流。交回 SVAC3 时用，这次不用 */
-  SIPCORE_MEDIA_UNIT_RTP = 2    /* 完整 RTP。这次收流和提交只用这一种 */
+  SIPCORE_MEDIA_UNIT_FRAME = 1, /* 一帧 ES。收流回调在 mediaKind=es 时交出；SubmitMedia 时由库打包成 PS/RTP */
+  SIPCORE_MEDIA_UNIT_RTP = 2    /* 完整 RTP。收流回调默认交出这一种 */
 } ESipCoreMediaUnitType;
 
-/** 码流编码。这次不用，RTP 单元的 codec 为 0。交回 SVAC3 时用 SIPCORE_CODEC_SVAC3。 */
+/**
+ * @brief 码流编码。
+ *
+ * RTP 单元的编码由 RTP 头内的 payload type 表示，codec 固定为 SIPCORE_CODEC_NONE。
+ * FRAME 单元必须填写 data 的实际编码。SVAC2、SVAC3、H264、H265 可提交；AAC、G711A 返回 NOT_SUPPORTED。
+ * SVAC2 与 SVAC3 是不同取值。PS 里 SVAC2 的 stream_type 为 0x80，SVAC3 为 0x70。
+ */
 typedef enum {
-  SIPCORE_CODEC_SVAC3 = 1, /* 交回时用，这次不用 */
-  SIPCORE_CODEC_AAC = 2,   /* 这次不用 */
-  SIPCORE_CODEC_G711A = 3  /* 这次不用 */
+  SIPCORE_CODEC_NONE = 0,  /**< RTP 单元使用，表示不由媒体单元指定编码 */
+  SIPCORE_CODEC_SVAC2 = 1, /**< SVAC 2.0 视频 */
+  SIPCORE_CODEC_SVAC3 = 2, /**< SVAC 3.0 视频 */
+  SIPCORE_CODEC_H264 = 3,  /**< H.264 视频 */
+  SIPCORE_CODEC_H265 = 4,  /**< H.265 视频 */
+  SIPCORE_CODEC_AAC = 5,   /**< AAC 音频 */
+  SIPCORE_CODEC_G711A = 6  /**< G.711 A-law 音频 */
 } ESipCoreCodec;
 
 /**
  * @brief 媒体单元。data 只在本次回调或本次 SubmitMedia 调用内有效。
  */
 struct SSipCoreMediaUnit {
-  ESipCoreMediaUnitType unitType; /**< 这次为 SIPCORE_MEDIA_UNIT_RTP */
-  ESipCoreCodec codec;            /**< 这次不用，RTP 为 0 */
-  uint32_t flags;         /**< KEYFRAME、GOP_END。这次不用，RTP 为 0 */
+  ESipCoreMediaUnitType unitType; /**< RTP 或 FRAME */
+  ESipCoreCodec codec;    /**< RTP 为 SIPCORE_CODEC_NONE；FRAME 为数据实际编码 */
+  uint32_t flags;         /**< FRAME 可用 KEYFRAME、GOP_END。收流回调在 I 帧上带 KEYFRAME。RTP 为 0 */
   const uint8_t *data;    /**< 媒体字节 */
   uint32_t dataSize;      /**< data 的字节数 */
 };

@@ -58,6 +58,7 @@ int32_t sdSipCoreDeinit(void);
  * @param[in] role ESipCoreRole。
  * @param[in] onEvent 事件回调，不可为 NULL。
  * @param[in] onStream 收流回调。不收流时为 NULL。Server 和 Client 都可传。
+ *            默认交出完整 RTP。Server Open 写 mediaKind=es 时交出 FRAME，编码可以是 H264、H265、SVAC2 或 SVAC3。
  * @param[in] userData 原样交给 onEvent 和 onStream。须保持有效直到 Destroy 返回。
  * @return SD_SIP_CORE_OK
  * @return SIPCORE_ERR_INVALID_PARAM handle 为 NULL
@@ -72,7 +73,7 @@ int32_t sdSipCoreCreate(HSIPCORE *handle, ESipCoreRole role, SipCoreEventCallbac
 /**
  * @brief 按角色解析 JSON 并启动传输。
  *
- * Server 成功只表示已经开始监听。
+ * Server 成功只表示已经开始监听。mediaKind 省略或 rtp 时收流回调交 RTP；写成 es 时交 FRAME，编码可以是 H264、H265、SVAC2 或 SVAC3。ps 返回 INVALID_FIELD。
  * Client 成功表示已经打开，并且 REGISTER 已发出。JSON 里的 routes 在打开时写入点播映射。
  * 上级是否注册成功看 CLIENT_REGISTER_STATE。打开已完成但 REGISTER 没发出时，返回发送错误，句柄保持打开。
  *
@@ -155,19 +156,23 @@ int32_t sdSipCoreGetInfo(HSIPCORE handle, const char *reqJson, char *respJson, i
 /**
  * @brief 向一路 gateway 点播提交媒体。
  *
- * 这次 unitType 必须是 SIPCORE_MEDIA_UNIT_RTP。data 指向完整 RTP，调用期间有效。库改写 SSRC 后发给上级。
- * 网关以后用帧交回 SVAC3。本库加密并打成 RTP，有上级点播这一路时发给该点播。这条路径尚未实现，其它 unitType 返回 NOT_SUPPORTED。
+ * unitType 为 SIPCORE_MEDIA_UNIT_RTP 时，codec 为 SIPCORE_CODEC_NONE。
+ * data 指向完整 RTP，调用期间有效。库改写 SSRC 后发给上级。
+ * unitType 为 SIPCORE_MEDIA_UNIT_FRAME 时，codec 须为 SIPCORE_CODEC_SVAC2、
+ * SIPCORE_CODEC_SVAC3、SIPCORE_CODEC_H264 或 SIPCORE_CODEC_H265，dataSize 须大于 0。
+ * 库按该路时钟生成 90 kHz 时间戳，打成 PS 再打成 RTP，按包经 UDP 发给上级。
+ * 同一路后续 FRAME 的 codec 必须与首次相同。AAC、G711A 的 FRAME 返回 NOT_SUPPORTED。
  *
  * @param[in] handle 已打开的 Client 句柄。
  * @param[in] playId 点播 ID。
  * @param[in] mediaUnit 媒体单元。
  * @return SD_SIP_CORE_OK
  * @return SIPCORE_ERR_INVALID_HANDLE 不是已打开的 Client
- * @return SIPCORE_ERR_INVALID_PARAM 单元、数据为空，或 RTP 长度不在 12～65535
- * @return SIPCORE_ERR_NOT_SUPPORTED unitType 不是 RTP
+ * @return SIPCORE_ERR_INVALID_PARAM 单元、数据为空，RTP 长度不在 12～65535，FRAME 长度为 0，编码不支持或与该路已选编码不同
+ * @return SIPCORE_ERR_NOT_SUPPORTED unitType 不是 RTP 或 FRAME，或 FRAME 编码为 AAC、G711A
  * @return SIPCORE_ERR_SESSION_NOT_FOUND 点播不存在、已结束或还没有发送口
  * @return SIPCORE_ERR_WRONG_STATE 不是 gateway，或还没有应答
- * @return SIPCORE_ERR_INTERNAL 发送失败
+ * @return SIPCORE_ERR_INTERNAL 打包或发送失败
  */
 int32_t sdSipCoreSubmitMedia(HSIPCORE handle, uint64_t playId, const struct SSipCoreMediaUnit *mediaUnit);
 
