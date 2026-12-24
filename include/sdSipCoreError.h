@@ -6,7 +6,7 @@
  * 说明文字由 sdSipCoreErrorText() 给出。未知整数也接受。
  *
  * @author <support@bjsdwlkj.cn>
- * @version 0.1.0
+ * @version 0.6.24
  * @date 2026-11-19
  */
 /* Copyright (C) 2018-2026, SDWL Inc.

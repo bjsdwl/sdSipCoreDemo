@@ -6,7 +6,7 @@
  * 命令和事件正文是 UTF-8 JSON。口令不进入事件。
  *
  * @author <support@bjsdwlkj.cn>
- * @version 0.1.0
+ * @version 0.6.24
  * @date 2026-11-19
  */
 /* Copyright (C) 2018-2026, SDWL Inc.
