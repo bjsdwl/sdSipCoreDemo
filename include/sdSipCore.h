@@ -8,7 +8,7 @@
  * 返回值除 sdSipCoreErrorText() 外都是 ESipCoreError。
  *
  * @author <support@bjsdwlkj.cn>
- * @version 0.6.24
+ * @version 0.8.26
  * @date 2026-11-19
  */
 /* Copyright (C) 2018-2026, SDWL Inc.
@@ -75,6 +75,8 @@ int32_t sdSipCoreCreate(HSIPCORE *handle, ESipCoreRole role, SipCoreEventCallbac
  *
  * Server 成功只表示已经开始监听。mediaKind 省略或 rtp 时收流回调交 RTP；写成 es 时交 FRAME，编码可以是 H264、H265、SVAC2 或 SVAC3。ps 返回 INVALID_FIELD。
  * Client 成功表示已经打开，并且 REGISTER 已发出。JSON 里的 routes 在打开时写入点播映射。
+ * Client 可写 dumpDir。省略或空串不存盘。相对路径相对可执行文件目录。
+ * 写了 dumpDir 时，FRAME 打成 RTP 后按 2 字节大端长度加 RTP 写入该目录，文件名为 rtp-<通道编码>-<playId>-<年月日-时分秒毫秒>.bin。RTP 直通不写。
  * 上级是否注册成功看 CLIENT_REGISTER_STATE。打开已完成但 REGISTER 没发出时，返回发送错误，句柄保持打开。
  *
  * @param[in] handle Create 得到的句柄。

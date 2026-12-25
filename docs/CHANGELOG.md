@@ -13,7 +13,7 @@
 
 - FRAME 的 90 kHz 时间戳由库按 25 fps 推进，首帧为 0，之后每帧加 3600
 - PS over RTP 满包长度为 1212。非 MPEG-TS 的帧尾 RTP 置 Marker
-- 更新 Windows、Linux、HI3511C 的 Release 库
+- 更新 Windows、Linux、HI3511C 的 Release 库至 commlibs `3.24.22` 与 sdsipcore `0.8.26`
 
 ## [1.0.2] - 2026-12-24
 
