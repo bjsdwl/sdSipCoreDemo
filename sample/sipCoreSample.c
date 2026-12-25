@@ -22,7 +22,8 @@
  *   Ctrl+C → Destroy → Deinit
  *
  * 默认从库里得到流后不经修改，原样返回给库（RTP）。收包只入队，另一线程 SubmitMedia。
- * --frame 时 Server Open 写 mediaKind=es，库交 FRAME。发送线程按 FRAME 交回，本路见到 I 帧之前丢掉 P 帧。
+ * --frame 时 Server Open 写 mediaKind=es，库交 FRAME。发送线程按 FRAME 交回。本路见到 I 帧之前丢掉 P 帧。
+ * --dump 时 Client Open 写 dumpDir=logs/rtp。库把打包后的 RTP 存成 rtp-<通道编码>-<playId>-<时间>.bin。需要 --frame。
  */
 
 /* 一路。一个上级通道、一台下级、一个源通道。 */
@@ -97,6 +98,7 @@ struct SDemoRtpQueue {
 
 static struct SDemoRtpQueue g_rtpQueue;
 static int g_frameMode;
+static int g_dumpMode;
 
 static void freeFrameSlot(struct SDemoFrame *pSlot) {
   if (pSlot == NULL) return;
@@ -440,6 +442,7 @@ static const char *g_serverUpsertUacJson =
  *   "expires": 3600,                    // 可省略。默认 3600。1～604800 秒
  *   "heartbeat": 60,                    // 可省略。默认 60。1～86400 秒
  *   "heartbeatRetry": 3,                // 可省略。默认 3。1～30
+ *   "dumpDir": "logs/rtp",              // 可省略。空则不存盘。相对路径相对可执行文件目录。FRAME 打包 RTP 写成 rtp-<通道编码>-<playId>-<时间>.bin
  *   "routes": [                         // 可省略。点播映射，打开时写入。最多 63 条。没有通道则省略或 []
  *     {
  *       "channelId": "13020000001310000001", // 必填。上级通道
@@ -473,6 +476,42 @@ static const char *g_clientOpenJson =
     "  \"expires\": 3600,\n"
     "  \"heartbeat\": 60,\n"
     "  \"heartbeatRetry\": 3,\n"
+    "  \"routes\": [\n"
+    "    {\n"
+    "      \"channelId\": \"13020000001310000001\",\n"
+    "      \"deviceId\": \"35080000001320000191\",\n"
+    "      \"sourceChannelId\": \"35080000001320000191\",\n"
+    "      \"name\": \"通道1\"\n"
+    "    }\n"
+    "  ]\n"
+    "}";
+
+/* --dump 时 Client Open。其余字段与 g_clientOpenJson 相同，只多 dumpDir=logs/rtp。
+ * 相对路径相对可执行文件目录。库把 FRAME 打成的 RTP 存成 rtp-<通道编码>-<playId>-<时间>.bin。
+ */
+static const char *g_clientOpenFrameJson =
+    "{\n"
+    "  \"deviceId\": \"13020000001180000011\",\n"
+    "  \"name\": \"sdSipCoreDemo\",\n"
+    "  \"manufacturer\": \"SDWL\",\n"
+    "  \"model\": \"sdSipCoreDemo\",\n"
+    "  \"password\": \"12345678a\",\n"
+    "  \"userAgent\": \"sdSipCoreDemo\",\n"
+    "  \"id\": \"platform0\",\n"
+    "  \"platform\": {\n"
+    "    \"id\": \"13020000002000000101\",\n"
+    "    \"ip\": \"192.168.14.40\",\n"
+    "    \"port\": 5060\n"
+    "  },\n"
+    "  \"local\": {\n"
+    "    \"ip\": \"192.168.14.35\",\n"
+    "    \"port\": 21234\n"
+    "  },\n"
+    "  \"realm\": \"1302000000\",\n"
+    "  \"expires\": 3600,\n"
+    "  \"heartbeat\": 60,\n"
+    "  \"heartbeatRetry\": 3,\n"
+    "  \"dumpDir\": \"logs/rtp\",\n"
     "  \"routes\": [\n"
     "    {\n"
     "      \"channelId\": \"13020000001310000001\",\n"
@@ -962,6 +1001,7 @@ static int onClientEvent(size_t userData, size_t id, const void *info, size_t in
 
 static int openClient(struct SDemoApp *pApp) {
   int32_t code;
+  const char *pOpenJson = g_dumpMode ? g_clientOpenFrameJson : g_clientOpenJson;
   code = sdSipCoreCreate(&pApp->hClient, SIP_CORE_ROLE_CLIENT, onClientEvent, NULL, (size_t)(uintptr_t)pApp);
   if (code != SD_SIP_CORE_OK) {
     fprintf(stderr, "创建上级客户端失败 %d %s\n", code, sdSipCoreErrorText(code));
@@ -972,9 +1012,9 @@ static int openClient(struct SDemoApp *pApp) {
     g_rtpQueue.hClient = pApp->hClient;
     osThreadMutexUnlock(&g_rtpQueue.lock);
   }
-  printf("[打开] Client Open\n%s\n", g_clientOpenJson);
+  printf("[打开] Client Open\n%s\n", pOpenJson);
   fflush(stdout);
-  code = sdSipCoreOpen(pApp->hClient, g_clientOpenJson);
+  code = sdSipCoreOpen(pApp->hClient, pOpenJson);
   if (code != SD_SIP_CORE_OK) {
     fprintf(stderr, "[打开] Client Open 失败 %d %s\n", code, sdSipCoreErrorText(code));
     if (g_rtpQueue.started) {
@@ -1006,11 +1046,12 @@ static void printUsage(const char *pArgv0) {
   const char *pName = "sdSipCoreDemo";
   if (pArgv0 != NULL && pArgv0[0] != '\0') pName = pArgv0;
   fprintf(stderr,
-          "用法: %s [--server] [--client] [--frame]\n"
+          "用法: %s [--server] [--client] [--frame] [--dump]\n"
           "  不加参数时 Server 和 Client 一起运行。\n"
           "  --server  只监听 192.168.10.35:5060。Open 带上一台，再追加 35080000001320000010\n"
           "  --client  只从 192.168.14.35:21234 向 192.168.14.40:5060 注册\n"
           "  --frame   Server 收 FRAME，点播后按 FRAME 交回。需要 Server 和 Client\n"
+          "  --dump    Client 把打包 RTP 存到 logs/rtp。需要 --frame\n"
           "JSON 写在本文件的常量里。Ctrl+C 结束。\n",
           pName);
 }
@@ -1033,6 +1074,8 @@ int main(int argc, char **argv) {
       sawRole = 1;
     } else if (strcmp(argv[i], "--frame") == 0) {
       g_frameMode = 1;
+    } else if (strcmp(argv[i], "--dump") == 0) {
+      g_dumpMode = 1;
     } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
       printUsage(argv[0]);
       return 0;
@@ -1048,6 +1091,11 @@ int main(int argc, char **argv) {
   }
   if (g_frameMode && (!enableClient || !enableServer)) {
     fprintf(stderr, "--frame 需要 Server 和 Client。\n");
+    printUsage(argv[0]);
+    return 1;
+  }
+  if (g_dumpMode && !g_frameMode) {
+    fprintf(stderr, "--dump 需要 --frame。\n");
     printUsage(argv[0]);
     return 1;
   }
@@ -1070,6 +1118,9 @@ int main(int argc, char **argv) {
   if (enableClient) printf("Client 本机 192.168.14.35:21234，向上级 192.168.14.40:5060 注册。\n");
   if (g_frameMode) {
     printf("FRAME 模式：库交下级 H264/H265/SVAC2/SVAC3 ES，点播后按 FRAME 交回。见到 I 帧之前不送 P 帧。\n");
+  }
+  if (g_dumpMode) {
+    printf("存盘：打包 RTP 写到 logs/rtp/rtp-<通道编码>-<playId>-<时间>.bin。\n");
   }
   printf("Ctrl+C 结束。\n");
   fflush(stdout);
