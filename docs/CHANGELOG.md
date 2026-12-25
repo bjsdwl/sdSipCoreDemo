@@ -2,6 +2,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.0.3] - 2026-12-25
+
+### 新增
+
+- Client Open 可写 `dumpDir`。省略或空串不存盘。写了之后，FRAME 打成的 RTP 按 2 字节大端长度加 RTP 写入该目录，文件名为 `rtp-<通道编码>-<playId>-<年月日-时分秒毫秒>.bin`。RTP 直通不写
+- 示例增加 `--dump`。须与 `--frame` 一起使用，把打包 RTP 存到 `logs/rtp`
+
+### 变更
+
+- FRAME 的 90 kHz 时间戳由库按 25 fps 推进，首帧为 0，之后每帧加 3600
+- PS over RTP 满包长度为 1212。非 MPEG-TS 的帧尾 RTP 置 Marker
+- 更新 Windows、Linux、HI3511C 的 Release 库
+
 ## [1.0.2] - 2026-12-24
 
 ### 新增
