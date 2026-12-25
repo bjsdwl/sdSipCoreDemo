@@ -160,7 +160,8 @@ int32_t sdSipCoreGetInfo(HSIPCORE handle, const char *reqJson, char *respJson, i
  * data 指向完整 RTP，调用期间有效。库改写 SSRC 后发给上级。
  * unitType 为 SIPCORE_MEDIA_UNIT_FRAME 时，codec 须为 SIPCORE_CODEC_SVAC2、
  * SIPCORE_CODEC_SVAC3、SIPCORE_CODEC_H264 或 SIPCORE_CODEC_H265，dataSize 须大于 0。
- * 库按该路时钟生成 90 kHz 时间戳，打成 PS 再打成 RTP，按包经 UDP 发给上级。
+ * 90 kHz 时间戳由库按 25 fps 推进，首帧为 0，之后每帧加 3600。
+ * 库打成 PS 再打成 RTP，按包经 UDP 发给上级。
  * 同一路后续 FRAME 的 codec 必须与首次相同。AAC、G711A 的 FRAME 返回 NOT_SUPPORTED。
  *
  * @param[in] handle 已打开的 Client 句柄。

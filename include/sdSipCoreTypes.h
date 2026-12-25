@@ -125,6 +125,7 @@ typedef int (*SipCoreEventCallback)(size_t userData, size_t id, const void *info
  * 写成 es 时，库把下级 PS over RTP 解成明文 ES，收流回调交 FRAME，并带上 codec 和 KEYFRAME。
  * FRAME 可以是 H264、H265、SVAC2 或 SVAC3。本轮不交音频帧。ps 仍拒绝。
  * SubmitMedia 接受 RTP 或 FRAME。FRAME 由库打成 PS/RTP 后发给上级。
+ * 提交 FRAME 时，90 kHz 时间戳由库按 25 fps 推进，首帧为 0，之后每帧加 3600。
  */
 typedef enum {
   SIPCORE_MEDIA_UNIT_FRAME = 1, /* 一帧 ES。收流回调在 mediaKind=es 时交出；SubmitMedia 时由库打包成 PS/RTP */
